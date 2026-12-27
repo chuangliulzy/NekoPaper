@@ -672,3 +672,67 @@ test('V2 parity: full bootstrap shape, CRUD actions, flat Skill folder/single ex
     cleanup(root);
   }
 });
+
+test('companion inbox auto-recovers stale WAL/error turn instead of deadlocking, and rotate clears error state', async () => {
+  const root = makeTempDir();
+  const dataDir = path.join(root, 'data');
+  // Seed a stale WAL in-flight turn so boot recovers into stage=error + staleRecovered=true
+  const smSeed = new ModeCStateMachine({ dataDir });
+  smSeed.startTurn({ userInput: 'stuck turn', mode: 'rp', transport: 'manual' });
+  const staleNonce = smSeed.state.inFlightTurn.turnNonce;
+
+  const daemon = await createModeCDaemon({
+    dataDir,
+    port: 0,
+    token: 'companion-recover-token',
+    winBridgeExePath: path.join(root, 'missing-bridge.exe'),
+  });
+  const started = await daemon.start();
+  const base = started.url;
+  const authHeaders = {
+    Authorization: 'Bearer companion-recover-token',
+    'Content-Type': 'application/json',
+  };
+
+  try {
+    // 1. Confirm boot entered staleRecovered error state with non-null inFlightTurn
+    const bootState = await (await fetch(`${base}/api/mode-c/state`, { headers: authHeaders })).json();
+    assert.equal(bootState.pipeline.stage, 'error');
+    assert.equal(bootState.inFlightTurn.staleRecovered, true);
+    assert.equal(bootState.inFlightTurn.turnNonce, staleNonce);
+
+    // 2. Simulate mobile companion queuing a new message while stale error sits in inFlightTurn
+    daemon.tavern.companionWeb.pendingInput = {
+      id: 'mobile-msg-1',
+      text: '手机端测试消息',
+      createdAt: Date.now(),
+    };
+
+    // Wait up to 3s for companionInboxTimer (1.2s) to drain, clear stale turn, and dispatch fresh turn
+    let nextState = bootState;
+    for (let i = 0; i < 15; i++) {
+      await new Promise((r) => setTimeout(r, 250));
+      nextState = await (await fetch(`${base}/api/mode-c/state`, { headers: authHeaders })).json();
+      if (nextState.inFlightTurn && nextState.inFlightTurn.turnNonce !== staleNonce) break;
+    }
+
+    assert.notEqual(nextState.inFlightTurn?.turnNonce, staleNonce);
+    assert.equal(nextState.inFlightTurn?.userInput, '手机端测试消息');
+    assert.equal(nextState.pipeline.stage, 'waiting_reply');
+    assert.equal(daemon.tavern.companionWeb.pendingInput, null);
+
+    // 3. Force error state and confirm /api/mode-c/rotate auto-clears non-busy error remnant
+    daemon.stateMachine.advanceStage('error', 'simulated failure', 'simulated failure');
+    const rot = await (await fetch(`${base}/api/mode-c/rotate`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ reason: 'manual_rotate' }),
+    })).json();
+    assert.equal(rot.ok, true);
+    assert.equal(rot.state.inFlightTurn, null);
+    assert.notEqual(rot.state.pipeline.stage, 'error');
+  } finally {
+    await daemon.stop();
+    cleanup(root);
+  }
+});

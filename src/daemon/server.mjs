@@ -519,8 +519,20 @@ export async function createModeCDaemon(overrides = {}) {
       let autoSent = false;
       let autoSendError = null;
       let baselineCopyCount = 0;
-      const targetHwnd = stateMachine.state.dock.targetHwnd;
+      let targetHwnd = stateMachine.state.dock.targetHwnd;
       if (bridge.isExePresent()) {
+        if (!targetHwnd) {
+          try {
+            const listRes = await bridge.listWindows();
+            const found = (listRes?.windows || []).find((w) => w.isLikelyMainGemini || w.isGeminiProcess);
+            if (found?.hwnd) {
+              targetHwnd = found.hwnd;
+              stateMachine.updateDock({ targetHwnd });
+            }
+          } catch {
+            // non-fatal
+          }
+        }
         try {
           const preProbe = await bridge.probeUi(targetHwnd);
           baselineCopyCount = Number(preProbe?.matchedCounts?.copy ?? 0);
@@ -528,7 +540,20 @@ export async function createModeCDaemon(overrides = {}) {
           baselineCopyCount = 0;
         }
         stateMachine.advanceStage('dispatching', '已写入 turn_bundle.md，正在向 Gemini 桌面端发送短触发词');
-        const sendRes = await bridge.sendText(written.instruction, targetHwnd);
+        let sendRes = await bridge.sendText(written.instruction, targetHwnd);
+        if (!sendRes.ok && /Invalid targetHwnd|not found/i.test(String(sendRes.error || ''))) {
+          try {
+            const listRes = await bridge.listWindows();
+            const found = (listRes?.windows || []).find((w) => w.isLikelyMainGemini || w.isGeminiProcess);
+            if (found?.hwnd && found.hwnd !== targetHwnd) {
+              targetHwnd = found.hwnd;
+              stateMachine.updateDock({ targetHwnd });
+              sendRes = await bridge.sendText(written.instruction, targetHwnd);
+            }
+          } catch {
+            // keep original sendRes
+          }
+        }
         autoSent = Boolean(sendRes.ok);
         if (!sendRes.ok) autoSendError = sendRes.error || null;
         else if (sendRes.skillChipTriggered === false) {
@@ -838,6 +863,9 @@ export async function createModeCDaemon(overrides = {}) {
     if (method === 'POST' && pathname === '/api/mode-c/rotate') {
       const body = await readJsonBody(req);
       const reason = String(body.reason || 'manual_rotate');
+      if (stateMachine.state.inFlightTurn && !stateMachine.isBusy()) {
+        stateMachine.cancelActiveTurn('换新对话自动复位旧异常回合');
+      }
       const resume = tavern.buildRotateResumePrompt({ reason });
       stateMachine.createBackup(`pre-rotate-${reason}`);
       stateMachine.clearChatDirty({ rotated: true, initialTokens: resume.estimatedTokens });
@@ -1393,9 +1421,13 @@ export async function createModeCDaemon(overrides = {}) {
       const cw = tavern.companionWeb;
       if (!cw) return;
       cw.recordDesktopRelayHeartbeat();
-      if (stateMachine.state.inFlightTurn || companionDispatchBusy) return;
+      if (companionDispatchBusy || stateMachine.isBusy()) return;
       const next = cw.popNextPendingInput();
       if (!next || !next.text) return;
+      if (stateMachine.state.inFlightTurn) {
+        // Auto-clear stale WAL-recovered or errored turn remnant so mobile companion never deadlocks
+        stateMachine.cancelActiveTurn('手机伴侣发起新回合，自动复位旧异常状态');
+      }
       companionDispatchBusy = true;
       void dispatchSend({
         text: next.text,
@@ -1403,7 +1435,20 @@ export async function createModeCDaemon(overrides = {}) {
         trigger: 'companion',
       })
         .then((res) => {
-          if (res && res.ok) {
+          const bridgeAutoFailed =
+            res &&
+            res.ok &&
+            res.transport === 'desktop_folder' &&
+            bridge.isExePresent() &&
+            res.autoSent === false;
+          if (bridgeAutoFailed) {
+            stateMachine.cancelActiveTurn('手机伴侣自动发送至 Gemini 桌面端失败，已复位');
+            cw.reportDesktopSendOutcome(
+              next.id,
+              false,
+              res.autoSendError || '未能自动发送到 Gemini 桌面端，请确认 Gemini 窗口未最小化后重试。',
+            );
+          } else if (res && res.ok) {
             cw.reportDesktopSendOutcome(next.id, true);
           } else {
             cw.reportDesktopSendOutcome(next.id, false, res?.error || '电脑端发起演绎失败');
