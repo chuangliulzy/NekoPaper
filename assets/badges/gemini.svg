@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="188" height="22" viewBox="0 0 188 22" role="img" aria-label="Gemini Desktop: Task + Skills">
+  <clipPath id="r"><rect width="188" height="22" rx="4" fill="#fff"/></clipPath>
+  <g clip-path="url(#r)">
+    <rect width="102" height="22" fill="#4b4742"/>
+    <rect x="102" width="86" height="22" fill="#5c7a67"/>
+  </g>
+  <g fill="#fff" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif" font-size="11">
+    <text x="51" y="15" font-weight="500">Gemini Desktop</text>
+    <text x="145" y="15" font-weight="600">Task + Skills</text>
+  </g>
+</svg>

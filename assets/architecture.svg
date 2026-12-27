@@ -1,0 +1,368 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 580" width="1160" height="580" role="img" aria-label="NekoPaper 通信链路与协作架构图">
+  <defs>
+    <!-- Soft MUJI paper background gradient -->
+    <linearGradient id="bgPaper" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#faf8f3" />
+      <stop offset="55%" stop-color="#f5f1e8" />
+      <stop offset="100%" stop-color="#f2ede2" />
+    </linearGradient>
+
+    <!-- Pastel rainbow ear-tip accent from NekoPaper logo -->
+    <linearGradient id="nekoRainbow" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#e8b6b2" />
+      <stop offset="32%" stop-color="#efd4a5" />
+      <stop offset="68%" stop-color="#b4dcd3" />
+      <stop offset="100%" stop-color="#c6bce8" />
+    </linearGradient>
+
+    <!-- Subtle paper dot texture -->
+    <pattern id="paperDots" width="20" height="20" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="0.85" fill="#cfc6b8" opacity="0.45" />
+    </pattern>
+
+    <!-- Soft warm card elevation shadow -->
+    <filter id="cardShadow" x="-8%" y="-10%" width="116%" height="126%">
+      <feDropShadow dx="0" dy="4" stdDeviation="6" flood-color="#5b4e3e" flood-opacity="0.075" />
+    </filter>
+    <filter id="pillShadow" x="-15%" y="-20%" width="130%" height="150%">
+      <feDropShadow dx="0" dy="2" stdDeviation="2.5" flood-color="#4e4335" flood-opacity="0.10" />
+    </filter>
+
+    <!-- Arrowhead markers -->
+    <marker id="arrBrown" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#8b5e3c" />
+    </marker>
+    <marker id="arrBlue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#4a6b82" />
+    </marker>
+    <marker id="arrGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#5c7a67" />
+    </marker>
+    <marker id="arrTerra" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#b06b42" />
+    </marker>
+  </defs>
+
+  <style>
+    .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace; }
+  </style>
+
+  <!-- Transparent outer canvas so it inherits host page background seamlessly -->
+  <!-- Top subtle pastel rainbow hairline -->
+  <path d="M 32 10 L 1128 10" stroke="url(#nekoRainbow)" stroke-width="3.5" stroke-linecap="round" />
+
+  <!-- ==================== HEADER BAR ==================== -->
+  <g transform="translate(32, 26)">
+    <!-- Mini cat-ear book mark -->
+    <rect x="0" y="2" width="34" height="34" rx="10" fill="#ffffff" stroke="#dfd6c7" stroke-width="1.2" filter="url(#pillShadow)" />
+    <path d="M 9 25 C 9 18 11 13 13 10 L 16 14 L 20 14 L 23 10 C 25 13 27 18 27 25" fill="none" stroke="#7a6856" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />
+    <path d="M 12.2 12.5 L 14.5 14.6 L 11.4 16 Z" fill="#efd4a5" />
+    <path d="M 23.8 12.5 L 21.5 14.6 L 24.6 16 Z" fill="#b4dcd3" />
+    <circle cx="15" cy="20" r="1.1" fill="#7a6856" />
+    <circle cx="21" cy="20" r="1.1" fill="#7a6856" />
+    <path d="M 17 22.5 Q 18 23.8 19 22.5" fill="none" stroke="#7a6856" stroke-width="1.3" stroke-linecap="round" />
+
+    <text x="46" y="18" class="sans" font-size="17" font-weight="700" fill="#3a322a">NekoPaper 通信链路与协作架构</text>
+    <text x="46" y="35" class="sans" font-size="11.5" fill="#827668">本地文件单向交换 · Skills 常驻注入 · Gemini Desktop Task 模式自动续读</text>
+
+    <!-- Right highlight badges -->
+    <g transform="translate(684, 6)">
+      <rect x="0" y="0" width="124" height="26" rx="13" fill="#ffffff" stroke="#dfd7c9" stroke-width="1" />
+      <circle cx="15" cy="13" r="4" fill="#8b5e3c" />
+      <text x="26" y="17" class="sans" font-size="11.5" font-weight="600" fill="#5b4d40">本地收发零延迟</text>
+
+      <rect x="134" y="0" width="126" height="26" rx="13" fill="#ffffff" stroke="#dfd7c9" stroke-width="1" />
+      <circle cx="149" cy="13" r="4" fill="#5c7a67" />
+      <text x="160" y="17" class="sans" font-size="11.5" font-weight="600" fill="#465f4f">Skills 常驻注入</text>
+
+      <rect x="270" y="0" width="142" height="26" rx="13" fill="#ffffff" stroke="#dfd7c9" stroke-width="1" />
+      <circle cx="285" cy="13" r="4" fill="#b06b42" />
+      <text x="296" y="17" class="sans" font-size="11.5" font-weight="600" fill="#7b4b2e">Task 遇截断自动续读</text>
+    </g>
+  </g>
+
+  <!-- Subtle header divider -->
+  <line x1="32" y1="78" x2="1128" y2="78" stroke="#8b8478" stroke-opacity="0.16" stroke-width="1" />
+
+  <!-- ==================== ZONE CONTAINERS ==================== -->
+  <!-- Zone 1: Client Layer -->
+  <rect x="28" y="96" width="246" height="416" rx="16" fill="#8b8478" fill-opacity="0.045" stroke="#8b8478" stroke-opacity="0.22" stroke-width="1.2" stroke-dasharray="5 4" />
+  <text x="44" y="117" class="mono" font-size="10.5" font-weight="700" fill="#7c756c" letter-spacing="0.8">CLIENT · 交互与阅读端</text>
+
+  <!-- Zone 2: Core & Relay Layer -->
+  <rect x="342" y="96" width="428" height="416" rx="16" fill="#8b8478" fill-opacity="0.045" stroke="#8b8478" stroke-opacity="0.22" stroke-width="1.2" stroke-dasharray="5 4" />
+  <text x="358" y="117" class="mono" font-size="10.5" font-weight="700" fill="#7c756c" letter-spacing="0.8">LOCAL CORE · 编译、状态机与本地交换目录</text>
+
+  <!-- Zone 3: Gemini Desktop Layer -->
+  <rect x="858" y="96" width="274" height="416" rx="16" fill="#8b8478" fill-opacity="0.045" stroke="#8b8478" stroke-opacity="0.22" stroke-width="1.2" stroke-dasharray="5 4" />
+  <text x="874" y="117" class="mono" font-size="10.5" font-weight="700" fill="#7c756c" letter-spacing="0.8">AI RUNTIME · 原生桌面端</text>
+
+  <!-- ==================== LEFT COLUMN CARDS ==================== -->
+  <!-- Card A1: Desktop Reader -->
+  <g transform="translate(42, 134)" filter="url(#cardShadow)">
+    <rect x="0" y="0" width="218" height="196" rx="14" fill="#ffffff" stroke="#e3dbd0" stroke-width="1.2" />
+    <path d="M 14 1 L 204 1 Q 217 1 217 12 L 217 12 L 1 12 L 1 12 Q 1 1 14 1 Z" fill="#8b5e3c" />
+
+    <!-- Book icon -->
+    <g transform="translate(16, 26)">
+      <rect x="0" y="0" width="30" height="30" rx="8" fill="#f7f1ea" />
+      <path d="M 7 10 Q 11 8.5 15 10.5 Q 19 8.5 23 10 L 23 21 Q 19 19.5 15 21.5 Q 11 19.5 7 21 Z" fill="none" stroke="#8b5e3c" stroke-width="1.5" stroke-linejoin="round" />
+      <line x1="15" y1="10.5" x2="15" y2="21.5" stroke="#8b5e3c" stroke-width="1.3" />
+    </g>
+    <text x="55" y="40" class="sans" font-size="14" font-weight="700" fill="#3a322a">NekoPaper 桌面端</text>
+    <text x="55" y="55" class="mono" font-size="10" fill="#8c7d6e">Chrome --app (:19876)</text>
+
+    <line x1="16" y1="68" x2="202" y2="68" stroke="#efe9df" stroke-width="1" />
+
+    <g transform="translate(16, 82)" class="sans" font-size="11.5" fill="#5d5247">
+      <circle cx="5" cy="5" r="2.6" fill="#8b5e3c" />
+      <text x="15" y="9">MUJI 暖米白纸感阅读窗口</text>
+
+      <circle cx="5" cy="30" r="2.6" fill="#8b5e3c" />
+      <text x="15" y="34">DWM 着色与自动磁吸贴靠</text>
+
+      <circle cx="5" cy="55" r="2.6" fill="#8b5e3c" />
+      <text x="15" y="59">角色卡 · 世界书 · MVU 渲染</text>
+
+      <circle cx="5" cy="80" r="2.6" fill="#8b5e3c" />
+      <text x="15" y="84">一键换窗续写引导包</text>
+    </g>
+  </g>
+
+  <!-- Card A2: Mobile PWA -->
+  <g transform="translate(42, 354)" filter="url(#cardShadow)">
+    <rect x="0" y="0" width="218" height="142" rx="14" fill="#ffffff" stroke="#e3dbd0" stroke-width="1.2" />
+    <path d="M 14 1 L 204 1 Q 217 1 217 12 L 217 12 L 1 12 L 1 12 Q 1 1 14 1 Z" fill="#b06b42" />
+
+    <!-- Phone icon -->
+    <g transform="translate(16, 26)">
+      <rect x="0" y="0" width="30" height="30" rx="8" fill="#fbf2ec" />
+      <rect x="10" y="6.5" width="10" height="17" rx="2.2" fill="none" stroke="#b06b42" stroke-width="1.5" />
+      <circle cx="15" cy="20.5" r="0.9" fill="#b06b42" />
+    </g>
+    <text x="55" y="40" class="sans" font-size="13.5" font-weight="700" fill="#3a322a">局域网手机伴侣 PWA</text>
+    <text x="55" y="55" class="mono" font-size="10" fill="#9a725a">ChaCha20-Poly1305</text>
+
+    <line x1="16" y1="68" x2="202" y2="68" stroke="#f2eae2" stroke-width="1" />
+
+    <g transform="translate(16, 82)" class="sans" font-size="11.5" fill="#5d5247">
+      <circle cx="5" cy="5" r="2.6" fill="#b06b42" />
+      <text x="15" y="9">扫码 / 8 位配对码直连</text>
+
+      <circle cx="5" cy="30" r="2.6" fill="#b06b42" />
+      <text x="15" y="34">移动端沉浸阅读与发话续写</text>
+    </g>
+  </g>
+
+  <!-- ==================== CENTER COLUMN CARDS ==================== -->
+  <!-- Card B1: Local Daemon -->
+  <g transform="translate(356, 134)" filter="url(#cardShadow)">
+    <rect x="0" y="0" width="400" height="142" rx="14" fill="#ffffff" stroke="#d8e0e5" stroke-width="1.3" />
+    <path d="M 14 1 L 386 1 Q 399 1 399 12 L 399 12 L 1 12 L 1 12 Q 1 1 14 1 Z" fill="#4a6b82" />
+
+    <!-- Daemon icon -->
+    <g transform="translate(15, 24)">
+      <rect x="0" y="0" width="30" height="30" rx="8" fill="#eef3f7" />
+      <circle cx="15" cy="15" r="5" fill="none" stroke="#4a6b82" stroke-width="1.6" />
+      <path d="M 15 6.5 L 15 9 M 15 21 L 15 23.5 M 6.5 15 L 9 15 M 21 15 L 23.5 15 M 9 9 L 11 11 M 19 19 L 21 21 M 21 9 L 19 11 M 11 19 L 9 21" stroke="#4a6b82" stroke-width="1.5" stroke-linecap="round" />
+    </g>
+    <text x="54" y="38" class="sans" font-size="14.5" font-weight="700" fill="#2e3b44">NekoPaper 本地守护进程</text>
+    <text x="54" y="53" class="mono" font-size="10" fill="#6f8391">src/daemon/ · 独立核心运行时</text>
+
+    <!-- Local data pill -->
+    <rect x="276" y="26" width="108" height="22" rx="11" fill="#eef3f7" stroke="#d2dfe8" stroke-width="1" />
+    <text x="330" y="41" text-anchor="middle" class="mono" font-size="10" font-weight="600" fill="#4a6b82">data/ 主数据库</text>
+
+    <!-- 3 Internal sub-modules -->
+    <g transform="translate(15, 68)">
+      <rect x="0" y="0" width="116" height="60" rx="9" fill="#f7f9fb" stroke="#dce5ec" stroke-width="1" />
+      <text x="10" y="20" class="sans" font-size="11.5" font-weight="700" fill="#3a5365">上下文编译</text>
+      <text x="10" y="36" class="sans" font-size="10" fill="#677987">预设 · scanLorebooks</text>
+      <text x="10" y="50" class="sans" font-size="10" fill="#677987">EJS 沙箱 · 记忆窗口</text>
+
+      <rect x="127" y="0" width="116" height="60" rx="9" fill="#f7f9fb" stroke="#dce5ec" stroke-width="1" />
+      <text x="137" y="20" class="sans" font-size="11.5" font-weight="700" fill="#3a5365">WAL 状态机</text>
+      <text x="137" y="36" class="sans" font-size="10" fill="#677987">turn_nonce 幂等</text>
+      <text x="137" y="50" class="sans" font-size="10" fill="#677987">异常恢复 · 滚动快照</text>
+
+      <rect x="254" y="0" width="116" height="60" rx="9" fill="#f7f9fb" stroke="#dce5ec" stroke-width="1" />
+      <text x="264" y="20" class="sans" font-size="11.5" font-weight="700" fill="#3a5365">原生桥接器</text>
+      <text x="264" y="36" class="mono" font-size="9.2" fill="#677987">gemini-win-bridge</text>
+      <text x="264" y="50" class="sans" font-size="10" fill="#677987">自动发送短触发指令</text>
+    </g>
+  </g>
+
+  <!-- Card B2: relay-folder/ -->
+  <g transform="translate(356, 344)" filter="url(#cardShadow)">
+    <rect x="0" y="0" width="400" height="152" rx="14" fill="#ffffff" stroke="#cfe0d5" stroke-width="1.3" />
+    <path d="M 14 1 L 386 1 Q 399 1 399 12 L 399 12 L 1 12 L 1 12 Q 1 1 14 1 Z" fill="#5c7a67" />
+
+    <!-- Folder icon -->
+    <g transform="translate(15, 21)">
+      <rect x="0" y="0" width="28" height="28" rx="8" fill="#edf4ef" />
+      <path d="M 6.5 10.5 C 6.5 9.4 7.4 8.5 8.5 8.5 L 12.2 8.5 L 14 10.5 L 20.5 10.5 C 21.6 10.5 22.5 11.4 22.5 12.5 L 22.5 19 C 22.5 20.1 21.6 21 20.5 21 L 8.5 21 C 7.4 21 6.5 20.1 6.5 19 Z" fill="none" stroke="#5c7a67" stroke-width="1.5" stroke-linejoin="round" />
+    </g>
+    <text x="51" y="34" class="mono" font-size="13.5" font-weight="700" fill="#2f4537">relay-folder/</text>
+    <text x="160" y="34" class="sans" font-size="11.5" fill="#6a8172">单向隔离挂载目录</text>
+
+    <rect x="275" y="20" width="110" height="21" rx="10.5" fill="#edf4ef" stroke="#cce0d3" stroke-width="1" />
+    <text x="330" y="34" text-anchor="middle" class="sans" font-size="10" font-weight="600" fill="#466852">与主库物理隔离</text>
+
+    <!-- Slot 1: to_gemini -->
+    <g transform="translate(15, 54)">
+      <rect x="0" y="0" width="370" height="27" rx="7" fill="#f4f8fb" stroke="#d5e2ec" stroke-width="1" />
+      <circle cx="12" cy="13.5" r="3.5" fill="#4a6b82" />
+      <text x="23" y="17.5" class="mono" font-size="10.8" font-weight="600" fill="#2f4759">to_gemini/turn_bundle.md</text>
+      <rect x="238" y="4.5" width="124" height="18" rx="9" fill="#e5eff6" />
+      <text x="300" y="17" text-anchor="middle" class="sans" font-size="9.8" font-weight="600" fill="#41637b">原子写入 · 附 nonce</text>
+    </g>
+
+    <!-- Slot 2: from_gemini -->
+    <g transform="translate(15, 87)">
+      <rect x="0" y="0" width="370" height="27" rx="7" fill="#fdf7f3" stroke="#eedbc9" stroke-width="1" />
+      <circle cx="12" cy="13.5" r="3.5" fill="#b06b42" />
+      <text x="23" y="17.5" class="mono" font-size="10.8" font-weight="600" fill="#6c4024">from_gemini/out_{nonce}.md</text>
+      <rect x="238" y="4.5" width="124" height="18" rx="9" fill="#f8e8dc" />
+      <text x="300" y="17" text-anchor="middle" class="sans" font-size="9.8" font-weight="600" fill="#9a5931">不可变文件 · 一次写入</text>
+    </g>
+
+    <!-- Slot 3: archive -->
+    <g transform="translate(15, 119)">
+      <rect x="0" y="0" width="370" height="25" rx="7" fill="#f4f9f5" stroke="#d2e3d7" stroke-width="1" />
+      <circle cx="12" cy="12.5" r="3.5" fill="#5c7a67" />
+      <text x="23" y="16.5" class="mono" font-size="10.8" font-weight="600" fill="#355240">archive/</text>
+      <text x="88" y="16" class="sans" font-size="10.5" fill="#5e7667">入库后自动归档，全程零删除，随时可追溯</text>
+    </g>
+  </g>
+
+  <!-- ==================== RIGHT COLUMN CARD ==================== -->
+  <g transform="translate(872, 134)" filter="url(#cardShadow)">
+    <rect x="0" y="0" width="246" height="362" rx="14" fill="#ffffff" stroke="#e2d9cc" stroke-width="1.3" />
+    <!-- Rainbow pastel accent top bar -->
+    <path d="M 14 1 L 232 1 Q 245 1 245 12 L 245 12 L 1 12 L 1 12 Q 1 1 14 1 Z" fill="url(#nekoRainbow)" />
+
+    <!-- Gemini sparkle icon -->
+    <g transform="translate(16, 26)">
+      <rect x="0" y="0" width="32" height="32" rx="9" fill="#faf6ef" stroke="#ebe1d2" stroke-width="1" />
+      <path d="M 16 6 C 16.5 12 20 15.5 26 16 C 20 16.5 16.5 20 16 26 C 15.5 20 12 16.5 6 16 C 12 15.5 15.5 12 16 6 Z" fill="#8b5e3c" opacity="0.88" />
+    </g>
+    <text x="58" y="40" class="sans" font-size="14.5" font-weight="700" fill="#3a322a">Gemini Desktop</text>
+    <text x="58" y="55" class="sans" font-size="10.5" fill="#87786a">直连原生模型 · 桌面端充沛额度</text>
+
+    <line x1="16" y1="69" x2="230" y2="69" stroke="#efe8de" stroke-width="1" />
+
+    <!-- Module 1: Skills -->
+    <g transform="translate(15, 82)">
+      <rect x="0" y="0" width="216" height="100" rx="10" fill="#fdfaf4" stroke="#eadcc8" stroke-width="1.1" />
+      <rect x="10" y="10" width="54" height="19" rx="9.5" fill="#f3e5cf" />
+      <text x="37" y="23" text-anchor="middle" class="mono" font-size="10" font-weight="700" fill="#7c5329">Skills</text>
+      <text x="72" y="23" class="mono" font-size="10.8" font-weight="700" fill="#4f3e2d">@tavern-rp-writer</text>
+
+      <text x="12" y="46" class="sans" font-size="11" fill="#635648">一次上传，常驻静态底盘：</text>
+      <text x="12" y="65" class="sans" font-size="10.5" fill="#7a6d5f">• 核心写作守则与输出结构契约</text>
+      <text x="12" y="83" class="sans" font-size="10.5" fill="#7a6d5f">• 本地挂载目录单向读写协议</text>
+    </g>
+
+    <!-- Module 2: Task + Connected folders -->
+    <g transform="translate(15, 196)">
+      <rect x="0" y="0" width="216" height="148" rx="10" fill="#f5faf6" stroke="#cde0d3" stroke-width="1.1" />
+      <rect x="10" y="10" width="46" height="19" rx="9.5" fill="#dcece1" />
+      <text x="33" y="23" text-anchor="middle" class="mono" font-size="10" font-weight="700" fill="#3a6349">Task</text>
+      <text x="64" y="23" class="sans" font-size="11.5" font-weight="700" fill="#2f4d3b">Connected folders</text>
+
+      <text x="12" y="48" class="sans" font-size="11" font-weight="600" fill="#3d5b49">1. 完整读取 turn_bundle.md</text>
+      <text x="24" y="65" class="sans" font-size="10.2" fill="#5b7866">遇截断可自主触发再次续读</text>
+
+      <text x="12" y="89" class="sans" font-size="11" font-weight="600" fill="#3d5b49">2. 一次性写入回复文件</text>
+      <text x="24" y="106" class="mono" font-size="9.8" fill="#5b7866">from_gemini/out_{nonce}.md</text>
+
+      <rect x="10" y="117" width="196" height="22" rx="6" fill="#e7f2ea" />
+      <text x="108" y="131.5" text-anchor="middle" class="sans" font-size="10" font-weight="600" fill="#3e624c">聊天框仅回一行极简回执</text>
+    </g>
+  </g>
+
+  <!-- ==================== NUMBERED DATA FLOW ARROWS ==================== -->
+
+  <!-- Flow 1: Desktop & PWA -> Daemon (clean non-overlapping rails) -->
+  <path d="M 260 176 L 352 176" fill="none" stroke="#8b5e3c" stroke-width="2.2" marker-end="url(#arrBrown)" />
+  <path d="M 260 406 L 288 406 Q 296 406 296 398 L 296 184 Q 296 176 304 176" fill="none" stroke="#b06b42" stroke-width="1.7" stroke-dasharray="4 3" opacity="0.65" />
+  <g transform="translate(278, 148)" filter="url(#pillShadow)">
+    <rect x="0" y="0" width="58" height="21" rx="10.5" fill="#8b5e3c" />
+    <text x="29" y="14" text-anchor="middle" class="sans" font-size="10" font-weight="700" fill="#ffffff">① 发话</text>
+  </g>
+
+  <!-- Flow 7: Daemon -> Desktop & PWA (pill sits cleanly ABOVE line, never crossed by vertical rails) -->
+  <path d="M 356 244 L 264 244" fill="none" stroke="#4a6b82" stroke-width="2.1" stroke-dasharray="5 3.5" marker-end="url(#arrBlue)" />
+  <path d="M 316 244 L 316 436 Q 316 444 308 444 L 264 444" fill="none" stroke="#4a6b82" stroke-width="1.8" stroke-dasharray="5 3.5" marker-end="url(#arrBlue)" opacity="0.82" />
+  <g transform="translate(272, 215)" filter="url(#pillShadow)">
+    <rect x="0" y="0" width="74" height="21" rx="10.5" fill="#4a6b82" />
+    <text x="37" y="14" text-anchor="middle" class="sans" font-size="10" font-weight="700" fill="#ffffff">⑦ 实时同步</text>
+  </g>
+
+  <!-- Flow 2: Daemon -> relay-folder (Unobstructed vertical arrow on left + label beside it) -->
+  <path d="M 380 276 L 380 340" fill="none" stroke="#4a6b82" stroke-width="2.2" marker-end="url(#arrBlue)" />
+  <g transform="translate(390, 298)" filter="url(#pillShadow)">
+    <rect x="0" y="0" width="160" height="22" rx="11" fill="#ffffff" stroke="#b9cddb" stroke-width="1.2" />
+    <circle cx="12" cy="11" r="7.5" fill="#4a6b82" />
+    <text x="12" y="14.5" text-anchor="middle" class="sans" font-size="9.5" font-weight="700" fill="#ffffff">2</text>
+    <text x="88" y="14.5" text-anchor="middle" class="sans" font-size="10.2" font-weight="600" fill="#355267">原子写 turn_bundle.md</text>
+  </g>
+
+  <!-- Flow 6: relay-folder -> Daemon (Unobstructed vertical arrow on right + label beside it) -->
+  <path d="M 734 344 L 734 280" fill="none" stroke="#5c7a67" stroke-width="2.2" stroke-dasharray="5 3.5" marker-end="url(#arrGreen)" />
+  <g transform="translate(558, 298)" filter="url(#pillShadow)">
+    <rect x="0" y="0" width="166" height="22" rx="11" fill="#ffffff" stroke="#bdd5c6" stroke-width="1.2" />
+    <circle cx="12" cy="11" r="7.5" fill="#5c7a67" />
+    <text x="12" y="14.5" text-anchor="middle" class="sans" font-size="9.5" font-weight="700" fill="#ffffff">6</text>
+    <text x="92" y="14.5" text-anchor="middle" class="sans" font-size="10.2" font-weight="600" fill="#3a5c47">校验 nonce 入库归档</text>
+  </g>
+
+  <!-- Flow 3: Daemon -> Gemini Desktop (Wider 116px gutter for breathing room) -->
+  <path d="M 756 202 L 868 202" fill="none" stroke="#8b5e3c" stroke-width="2.2" marker-end="url(#arrBrown)" />
+  <g transform="translate(768, 173)" filter="url(#pillShadow)">
+    <rect x="0" y="0" width="92" height="22" rx="11" fill="#8b5e3c" />
+    <text x="46" y="14.5" text-anchor="middle" class="sans" font-size="10" font-weight="700" fill="#ffffff">③ 桥接触发</text>
+  </g>
+  <text x="814" y="218" text-anchor="middle" class="mono" font-size="9" fill="#7c6d5d">@tavern-rp-writer</text>
+
+  <!-- Flow 4: relay-folder to_gemini -> Gemini Desktop Task (Aligned to to_gemini center y=411.5) -->
+  <path d="M 756 411 L 868 411" fill="none" stroke="#5c7a67" stroke-width="2.2" marker-end="url(#arrGreen)" />
+  <g transform="translate(770, 382)" filter="url(#pillShadow)">
+    <rect x="0" y="0" width="88" height="22" rx="11" fill="#5c7a67" />
+    <text x="44" y="14.5" text-anchor="middle" class="sans" font-size="10" font-weight="700" fill="#ffffff">④ 完整读取</text>
+  </g>
+
+  <!-- Flow 5: Gemini Desktop Task -> relay-folder from_gemini (Aligned to from_gemini center y=444.5) -->
+  <path d="M 872 445 L 760 445" fill="none" stroke="#b06b42" stroke-width="2.2" marker-end="url(#arrTerra)" />
+  <g transform="translate(770, 453)" filter="url(#pillShadow)">
+    <rect x="0" y="0" width="88" height="22" rx="11" fill="#b06b42" />
+    <text x="44" y="14.5" text-anchor="middle" class="sans" font-size="10" font-weight="700" fill="#ffffff">⑤ 写入回复</text>
+  </g>
+
+  <!-- ==================== FOOTER LEGEND BAR ==================== -->
+  <g transform="translate(28, 526)">
+    <rect x="0" y="0" width="1104" height="34" rx="10" fill="#8b8478" fill-opacity="0.045" stroke="#8b8478" stroke-opacity="0.18" stroke-width="1" />
+
+    <!-- Legend item 1 -->
+    <line x1="22" y1="17" x2="48" y2="17" stroke="#8b5e3c" stroke-width="2.2" />
+    <text x="56" y="21" class="sans" font-size="11" fill="#64584b">实线：主动触发 / 文件读写</text>
+
+    <!-- Legend item 2 -->
+    <line x1="232" y1="17" x2="258" y2="17" stroke="#4a6b82" stroke-width="2.1" stroke-dasharray="5 3" />
+    <text x="266" y="21" class="sans" font-size="11" fill="#64584b">虚线：轮询校验 / 实时回传</text>
+
+    <!-- Divider -->
+    <line x1="448" y1="9" x2="448" y2="25" stroke="#dfd7c8" stroke-width="1" />
+
+    <!-- Principle pills -->
+    <circle cx="472" cy="17" r="3.5" fill="#5c7a67" />
+    <text x="483" y="21" class="sans" font-size="11" fill="#544b41">主数据 <tspan class="mono" font-weight="600" fill="#4a6b82">data/</tspan> 与挂载目录强制隔离</text>
+
+    <circle cx="716" cy="17" r="3.5" fill="#b06b42" />
+    <text x="727" y="21" class="sans" font-size="11" fill="#544b41">历史回包移入 <tspan class="mono" font-weight="600" fill="#5c7a67">archive/</tspan> 全程零删除</text>
+
+    <circle cx="954" cy="17" r="3.5" fill="#8b5e3c" />
+    <text x="965" y="21" class="sans" font-size="11" fill="#544b41">自动拦截云同步盘</text>
+  </g>
+</svg>

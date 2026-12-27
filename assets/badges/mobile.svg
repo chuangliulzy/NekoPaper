@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="160" height="22" viewBox="0 0 160 22" role="img" aria-label="Mobile: LAN PWA · E2EE">
+  <clipPath id="r"><rect width="160" height="22" rx="4" fill="#fff"/></clipPath>
+  <g clip-path="url(#r)">
+    <rect width="52" height="22" fill="#4b4742"/>
+    <rect x="52" width="108" height="22" fill="#68785a"/>
+  </g>
+  <g fill="#fff" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif" font-size="11">
+    <text x="26" y="15" font-weight="500">Mobile</text>
+    <text x="106" y="15" font-weight="600">LAN PWA · E2EE</text>
+  </g>
+</svg>

@@ -1,0 +1,674 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { detectCloudSyncPath, resolveIsolatedDataDir, TAVERN_IN_AGY_ROOT } from '../src/daemon/config.mjs';
+import { ModeCStateMachine } from '../src/daemon/state-machine.mjs';
+import { FolderChannel, parseReplyEnvelope } from '../src/daemon/folder-channel.mjs';
+import { createModeCDaemon, injectModeCIntoHtml } from '../src/daemon/server.mjs';
+
+function makeTempDir(prefix = 'tavern-mode-c-test-') {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function cleanup(dir) {
+  try {
+    fs.rmSync(dir, { recursive: true, force: true });
+  } catch {
+    // ignore cleanup error on Windows
+  }
+}
+
+test('turn_nonce idempotency and double-commit prevention', () => {
+  const dir = makeTempDir();
+  try {
+    const sm = new ModeCStateMachine({ dataDir: dir });
+    const turn = sm.startTurn({ userInput: '推开酒馆木门', mode: 'rp', trigger: 'send' });
+    assert.ok(turn.turnNonce.startsWith('tn_'));
+    assert.equal(sm.isBusy(), true);
+
+    const check1 = sm.validateCommitNonce(turn.turnNonce);
+    assert.equal(check1.allowed, true);
+    sm.markCommitted(turn.turnNonce, { mode: 'rp', receipt: 'floor #1', addedTokens: 120 });
+    assert.equal(sm.isBusy(), false);
+    assert.equal(sm.hasCommittedNonce(turn.turnNonce), true);
+
+    // Second commit with same nonce MUST be blocked
+    const check2 = sm.validateCommitNonce(turn.turnNonce);
+    assert.equal(check2.allowed, false);
+    assert.equal(check2.code, 'duplicate_nonce');
+
+    // Restarting turn with already committed nonce MUST throw
+    assert.throws(() => sm.startTurn({ userInput: 'retry', turnNonce: turn.turnNonce }));
+  } finally {
+    cleanup(dir);
+  }
+});
+
+test('canceled-turn quarantine blocks delayed replies', () => {
+  const dir = makeTempDir();
+  try {
+    const sm = new ModeCStateMachine({ dataDir: dir });
+    const turn = sm.startTurn({ userInput: '拔出长剑', mode: 'rp' });
+    const { canceledNonce } = sm.cancelActiveTurn('用户点击取消');
+    assert.equal(canceledNonce, turn.turnNonce);
+    assert.equal(sm.state.pipeline.stage, 'canceled');
+    assert.equal(sm.isTurnCanceled(turn.turnNonce), true);
+
+    const late = sm.validateCommitNonce(turn.turnNonce);
+    assert.equal(late.allowed, false);
+    assert.equal(late.code, 'canceled_nonce');
+  } finally {
+    cleanup(dir);
+  }
+});
+
+test('WAL crash recovery surfaces stale in-flight turn without silent auto-resend', () => {
+  const dir = makeTempDir();
+  try {
+    const sm1 = new ModeCStateMachine({ dataDir: dir });
+    const turn = sm1.startTurn({ userInput: '未完成的消息', mode: 'rp' });
+    sm1.advanceStage('waiting_reply', '等待回复');
+
+    // Simulate process restart reading persisted WAL
+    const sm2 = new ModeCStateMachine({ dataDir: dir });
+    assert.ok(sm2.recoveredStaleTurn);
+    assert.equal(sm2.recoveredStaleTurn.turnNonce, turn.turnNonce);
+    assert.equal(sm2.state.inFlightTurn.staleRecovered, true);
+    assert.equal(sm2.state.pipeline.stage, 'error');
+    // Must not stay permanently stuck as busy
+    assert.equal(sm2.isBusy(), false);
+  } finally {
+    cleanup(dir);
+  }
+});
+
+test('rolling .backups/ keeps at most 10 snapshots', () => {
+  const dir = makeTempDir();
+  try {
+    const sm = new ModeCStateMachine({ dataDir: dir });
+    for (let i = 0; i < 14; i++) {
+      sm.createBackup(`snap-${i}`);
+    }
+    const backups = sm.listBackups();
+    assert.equal(backups.length, 10);
+    assert.equal(sm.state.backupCount, 10);
+  } finally {
+    cleanup(dir);
+  }
+});
+
+test('cloud-sync path detector and isolation guard', () => {
+  assert.equal(detectCloudSyncPath('C:\\Users\\Alice\\OneDrive\\Tavern').isCloudSynced, true);
+  assert.equal(detectCloudSyncPath('C:\\Users\\Alice\\Google Drive\\RP').isCloudSynced, true);
+  assert.equal(detectCloudSyncPath('/Users/alice/Dropbox/share').isCloudSynced, true);
+  assert.equal(detectCloudSyncPath('C:\\Users\\alice\\iCloud Drive\\notes').isCloudSynced, true);
+  assert.equal(detectCloudSyncPath('D:\\LocalData\\TavernShare').isCloudSynced, false);
+
+  assert.throws(() => resolveIsolatedDataDir(path.join(TAVERN_IN_AGY_ROOT, 'forbidden-data')));
+});
+
+test('folder-channel to_gemini/from_gemini atomic roundtrip and cloud rejection', async () => {
+  const root = makeTempDir('tavern-folder-test-');
+  const dataDir = path.join(root, 'canonical-data');
+  const mountDir = path.join(root, 'mounted-share');
+  fs.mkdirSync(dataDir, { recursive: true });
+  try {
+    const fc = new FolderChannel({ canonicalDataDir: dataDir, pollIntervalMs: 60_000 });
+
+    // Reject cloud sync paths
+    const badCloud = fc.configure({ enabled: true, path: 'C:\\Users\\Test\\OneDrive\\TavernShare' });
+    assert.equal(badCloud.ok, false);
+    assert.ok(badCloud.cloudWarning);
+
+    // Reject canonical data dir overlap
+    const badOverlap = fc.configure({ enabled: true, path: dataDir });
+    assert.equal(badOverlap.ok, false);
+
+    // Valid isolated folder
+    const okCfg = fc.configure({ enabled: true, path: mountDir });
+    assert.equal(okCfg.ok, true);
+
+    const written = fc.writeTurnBundle({
+      turnNonce: 'tn_roundtrip_01',
+      mode: 'rp',
+      promptText: '你走进了雨夜中的旧书店。',
+      meta: { cardName: '林晚', floorIndex: 0 },
+    });
+    assert.equal(fs.existsSync(written.bundlePath), true);
+    const bundleContent = fs.readFileSync(written.bundlePath, 'utf8');
+    assert.ok(bundleContent.includes('turn_nonce: "tn_roundtrip_01"'));
+
+    const received = [];
+    fc.on('reply', (payload) => received.push(payload));
+
+    // Write immutable reply file in from_gemini/
+    const outFile = path.join(mountDir, 'from_gemini', 'out_tn_roundtrip_01.md');
+    fs.writeFileSync(
+      outFile,
+      '---\nturn_nonce: "tn_roundtrip_01"\n---\n门上的铜铃轻轻晃动了一声。\n',
+      'utf8',
+    );
+    const found = await fc.scanNow();
+    assert.equal(found.length, 1);
+    assert.equal(received.length, 1);
+    assert.equal(received[0].turnNonce, 'tn_roundtrip_01');
+    assert.ok(received[0].replyText.includes('铜铃'));
+
+    // Zero deletes: original moved into archive/
+    assert.equal(fs.existsSync(outFile), false);
+    assert.equal(fs.existsSync(received[0].archivedPath), true);
+
+    // JSON envelope parsing check
+    const env = parseReplyEnvelope('out_tn_json_2.json', JSON.stringify({ turn_nonce: 'tn_json_2', reply: '你好' }));
+    assert.equal(env.turnNonce, 'tn_json_2');
+    assert.equal(env.replyText, '你好');
+  } finally {
+    cleanup(root);
+  }
+});
+
+test('injectModeCIntoHtml inserts before first script in head even when bundle contains "</head>" literal', () => {
+  const sampleHtml = '<!doctype html><html><head><title>App</title><script type="module">const x="</head>";</script></head><body></body></html>';
+  const out = injectModeCIntoHtml(sampleHtml, { token: 'abc', port: 18765, version: '0.1.0' });
+  const shimPos = out.indexOf('mode-c-shim.js');
+  const modulePos = out.indexOf('<script type="module">');
+  assert.ok(shimPos > 0 && shimPos < modulePos);
+  assert.ok(out.includes('const x="</head>"'));
+});
+
+test('HTTP server enforces Bearer 401, Origin 403, RP/OOC gate, chatDirty on rollback, and Skill export', async () => {
+  const dir = makeTempDir('tavern-server-test-');
+  const daemon = await createModeCDaemon({ dataDir: dir, port: 0, token: 'secret-test-token-123' });
+  const info = await daemon.start();
+  const base = info.url;
+  const authHeaders = {
+    Authorization: `Bearer ${info.token}`,
+    'Content-Type': 'application/json',
+  };
+
+  try {
+    // Unauthenticated API call -> 401
+    const unauth = await fetch(`${base}/api/mode-c/state`);
+    assert.equal(unauth.status, 401);
+
+    // Wrong token -> 401
+    const badTok = await fetch(`${base}/api/mode-c/state`, {
+      headers: { Authorization: 'Bearer wrong' },
+    });
+    assert.equal(badTok.status, 401);
+
+    // Disallowed Origin -> 403
+    const badOrigin = await fetch(`${base}/api/mode-c/state`, {
+      headers: { Authorization: `Bearer ${info.token}`, Origin: 'https://evil.example' },
+    });
+    assert.equal(badOrigin.status, 403);
+
+    // Valid auth -> 200
+    const stateRes = await fetch(`${base}/api/mode-c/state`, { headers: authHeaders });
+    assert.equal(stateRes.status, 200);
+    const stateJson = await stateRes.json();
+    assert.equal(stateJson.mode, 'rp');
+    assert.equal(stateJson.transport, 'manual');
+
+    // Explicit OOC mode gate: reply does NOT pollute RP story log
+    const oocSend = await fetch(`${base}/api/mode-c/send`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ text: '帮我总结一下当前设定', mode: 'ooc' }),
+    });
+    assert.equal(oocSend.status, 200);
+    const oocSendJson = await oocSend.json();
+    assert.ok(oocSendJson.compiledPrompt.includes('OOC'));
+
+    const oocCommit = await fetch(`${base}/api/mode-c/commit-manual`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ replyText: '好的，这是场外解释。', turnNonce: oocSendJson.turnNonce, mode: 'ooc' }),
+    });
+    assert.equal(oocCommit.status, 200);
+    const oocCommitJson = await oocCommit.json();
+    assert.equal(oocCommitJson.result.skippedStoryLog, true);
+    assert.equal(oocCommitJson.state.floorCount, 0);
+
+    // RP turn commit + duplicate nonce rejection
+    const rpSend = await fetch(`${base}/api/mode-c/send`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ text: '推开门走进酒馆', mode: 'rp' }),
+    });
+    const rpSendJson = await rpSend.json();
+    assert.equal(rpSend.status, 200);
+
+    const rpCommit = await fetch(`${base}/api/mode-c/commit-manual`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        replyText: '柜台后的少女抬起头。\n<memory_summary>玩家推门进入酒馆。</memory_summary>\n<wave_options>\n- 问候：上前打招呼\n</wave_options>',
+        turnNonce: rpSendJson.turnNonce,
+        mode: 'rp',
+      }),
+    });
+    assert.equal(rpCommit.status, 200);
+    const rpCommitJson = await rpCommit.json();
+    assert.equal(rpCommitJson.result.skippedStoryLog, false);
+    assert.equal(rpCommitJson.state.floorCount, 1);
+
+    // Double commit same nonce -> 409
+    const dupCommit = await fetch(`${base}/api/mode-c/commit-manual`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ replyText: '重复提交', turnNonce: rpSendJson.turnNonce, mode: 'rp' }),
+    });
+    assert.equal(dupCommit.status, 409);
+
+    // Rollback via /api/rpc marks chatDirty = true
+    const rbRes = await fetch(`${base}/api/rpc`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ action: 'story_app_rollback_turn', params: { keepCount: 0 } }),
+    });
+    assert.equal(rbRes.status, 200);
+    const afterRb = await (await fetch(`${base}/api/mode-c/state`, { headers: authHeaders })).json();
+    assert.equal(afterRb.chatDirty, true);
+
+    // Rotate clears chatDirty and returns resume prompt
+    const rotRes = await fetch(`${base}/api/mode-c/rotate`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ reason: 'test_rotate' }),
+    });
+    assert.equal(rotRes.status, 200);
+    const rotJson = await rotRes.json();
+    assert.equal(rotJson.state.chatDirty, false);
+    assert.ok(rotJson.promptText.includes('续写引导'));
+
+    // Skill presets & ZIP export
+    const presetsRes = await fetch(`${base}/api/skill/presets`, { headers: authHeaders });
+    assert.equal(presetsRes.status, 200);
+    const presetsJson = await presetsRes.json();
+    assert.ok(presetsJson.builtinPresets.length >= 6);
+
+    const exportRes = await fetch(`${base}/api/skill/export`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ skillName: 'tavern-rp-writer' }),
+    });
+    assert.equal(exportRes.status, 200);
+    assert.equal(exportRes.headers.get('content-type'), 'application/zip');
+    assert.ok((exportRes.headers.get('x-skill-hash') || '').length >= 16);
+    const zipBuf = Buffer.from(await exportRes.arrayBuffer());
+    assert.ok(zipBuf.length > 500);
+    // ZIP magic bytes PK\x03\x04
+    assert.equal(zipBuf[0], 0x50);
+    assert.equal(zipBuf[1], 0x4b);
+
+    // MV3 extension poll & desync event
+    const extEvt = await fetch(`${base}/api/ext/event`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ event: 'desync', message: '用户在网页直接输入' }),
+    });
+    assert.equal(extEvt.status, 200);
+    const afterDesync = await (await fetch(`${base}/api/mode-c/state`, { headers: authHeaders })).json();
+    assert.ok(afterDesync.desync);
+    assert.equal(afterDesync.bridge.webExtension.connected, true);
+
+    await fetch(`${base}/api/mode-c/desync/dismiss`, { method: 'POST', headers: authHeaders, body: '{}' });
+    const afterDismiss = await (await fetch(`${base}/api/mode-c/state`, { headers: authHeaders })).json();
+    assert.equal(afterDismiss.desync, null);
+  } finally {
+    await daemon.stop();
+    cleanup(dir);
+  }
+});
+
+test('regression (#1, #2, #9): stage/cancel director input, rollbackToTurn by turnId+inclusive, and ext error/cancel/test_check events', async () => {
+  const dir = makeTempDir('tavern-reg-test-');
+  const daemon = await createModeCDaemon({ dataDir: dir, port: 0, token: 'reg-token-456' });
+  const info = await daemon.start();
+  const base = info.url;
+  const authHeaders = {
+    Authorization: `Bearer ${info.token}`,
+    'Content-Type': 'application/json',
+  };
+
+  try {
+    // Commit 3 RP floors
+    const turnIds = [];
+    for (let i = 1; i <= 3; i++) {
+      const s = await (await fetch(`${base}/api/mode-c/send`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ text: `行动 ${i}`, mode: 'rp' }),
+      })).json();
+      const c = await (await fetch(`${base}/api/mode-c/commit-manual`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ replyText: `回复 ${i}`, turnNonce: s.turnNonce, mode: 'rp' }),
+      })).json();
+      assert.equal(c.ok, true);
+      turnIds.push(c.result.turn.turnId);
+    }
+
+    // #1: story_app_stage_director_input & story_app_cancel_submission
+    const stageRes = await (await fetch(`${base}/api/rpc`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        action: 'story_app_stage_director_input',
+        params: { text: '测试输入', submissionId: 'sub_001', source: 'ui' },
+      }),
+    })).json();
+    assert.ok(!stageRes.isError);
+    assert.equal(stageRes.structuredContent.ok, true);
+    assert.equal(stageRes.structuredContent.nextTurnIndex, 4);
+    assert.equal(stageRes.structuredContent.submissionId, 'sub_001');
+
+    const cancelRes = await (await fetch(`${base}/api/rpc`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        action: 'story_app_cancel_submission',
+        params: { submissionId: 'sub_001' },
+      }),
+    })).json();
+    assert.ok(!cancelRes.isError);
+    assert.equal(cancelRes.structuredContent.canceled, true);
+
+    // Re-staging canceled submissionId must be rejected
+    const restageRes = await (await fetch(`${base}/api/rpc`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        action: 'story_app_stage_director_input',
+        params: { text: '迟到提交', submissionId: 'sub_001', source: 'ui' },
+      }),
+    })).json();
+    assert.equal(restageRes.isError, true);
+
+    // #2: story_app_rollback_turn with { turnId, inclusive: false } deletes turnId and everything after
+    const rbRes = await (await fetch(`${base}/api/rpc`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        action: 'story_app_rollback_turn',
+        params: { turnId: turnIds[1], inclusive: false },
+      }),
+    })).json();
+    assert.ok(!rbRes.isError);
+    assert.equal(rbRes.structuredContent.storyTurns.length, 1);
+    assert.equal(rbRes.structuredContent.storyTurns[0].turnId, turnIds[0]);
+
+    const afterRbState = await (await fetch(`${base}/api/mode-c/state`, { headers: authHeaders })).json();
+    assert.equal(afterRbState.chatDirty, true);
+
+    // #9: /api/ext/event handles reply_error, command_error, reply_canceled, and test_check
+    const tcRes = await fetch(`${base}/api/ext/event`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ event: 'test_check', ok: true, url: 'https://gemini.google.com/app' }),
+    });
+    assert.equal(tcRes.status, 200);
+    const sAfterTc = await (await fetch(`${base}/api/mode-c/state`, { headers: authHeaders })).json();
+    assert.equal(sAfterTc.lastExtProbe?.event, 'test_check');
+    assert.equal(sAfterTc.lastExtProbe?.ok, true);
+
+    // Start web_ext turn then cancel via reply_canceled
+    const wSend1 = await (await fetch(`${base}/api/mode-c/send`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ text: '网页测试1', mode: 'rp', transport: 'web_ext' }),
+    })).json();
+    assert.equal(wSend1.ok, true);
+    await fetch(`${base}/api/ext/event`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ event: 'reply_canceled', reason: '用户中断生成' }),
+    });
+    const sAfterCancel = await (await fetch(`${base}/api/mode-c/state`, { headers: authHeaders })).json();
+    assert.equal(sAfterCancel.pipeline.stage, 'canceled');
+
+    // Start web_ext turn then fail via reply_error
+    await fetch(`${base}/api/mode-c/send`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ text: '网页测试2', mode: 'rp', transport: 'web_ext' }),
+    });
+    await fetch(`${base}/api/ext/event`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ event: 'reply_error', error: 'DOM 节点超时' }),
+    });
+    const sAfterErr = await (await fetch(`${base}/api/mode-c/state`, { headers: authHeaders })).json();
+    assert.equal(sAfterErr.pipeline.stage, 'error');
+    assert.equal(sAfterErr.pipeline.error, 'DOM 节点超时');
+
+    // command_error also moves pipeline to error
+    await fetch(`${base}/api/ext/event`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ event: 'command_error', message: '未找到输入框' }),
+    });
+    const sAfterCmdErr = await (await fetch(`${base}/api/mode-c/state`, { headers: authHeaders })).json();
+    assert.equal(sAfterCmdErr.pipeline.stage, 'error');
+    assert.equal(sAfterCmdErr.pipeline.error, '未找到输入框');
+  } finally {
+    await daemon.stop();
+    cleanup(dir);
+  }
+});
+
+test('V2 parity: full bootstrap shape, CRUD actions, flat Skill folder/single export, and read-only AGY import', async () => {
+  const root = makeTempDir('tavern-v2-test-');
+  const dataDir = path.join(root, 'data');
+  const fakeSkillsDir = path.join(root, 'generated-skills');
+  const fakeAgyDir = path.join(root, 'fake-agy');
+  fs.mkdirSync(path.join(fakeAgyDir, 'cards'), { recursive: true });
+  fs.mkdirSync(path.join(fakeAgyDir, 'presets'), { recursive: true });
+  fs.writeFileSync(
+    path.join(fakeAgyDir, 'config.json'),
+    JSON.stringify({ enabled: true, userName: '林深', activeCardId: 'card-demo' }),
+    'utf8',
+  );
+  const srcCardPath = path.join(fakeAgyDir, 'cards', 'card-demo.json');
+  const srcCardJson = JSON.stringify({
+    id: 'card-demo',
+    name: '测试角色',
+    description: '一位冷静的图书管理员',
+    personality: '温柔而克制',
+    scenario: '深夜旧书店',
+    firstMessage: '你来了。',
+    tags: ['日常'],
+    importedAt: new Date().toISOString(),
+  });
+  fs.writeFileSync(srcCardPath, srcCardJson, 'utf8');
+  const srcMtimeBefore = fs.statSync(srcCardPath).mtimeMs;
+
+  const daemon = await createModeCDaemon({
+    dataDir,
+    generatedSkillsDir: fakeSkillsDir,
+    agySourceDataDir: fakeAgyDir,
+    port: 0,
+    token: 'v2-token-789',
+  });
+  const info = await daemon.start();
+  const base = info.url;
+  const authHeaders = {
+    Authorization: `Bearer ${info.token}`,
+    'Content-Type': 'application/json',
+  };
+
+  try {
+    // 1. Full bootstrap shape
+    const bootRes = await (await fetch(`${base}/api/rpc`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ action: 'story_app_bootstrap', params: {} }),
+    })).json();
+    assert.ok(!bootRes.isError);
+    const b = bootRes.structuredContent;
+    for (const key of [
+      'config',
+      'cards',
+      'presets',
+      'lorebooks',
+      'snapshots',
+      'sessionState',
+      'statData',
+      'scopedVariables',
+      'latestOptions',
+      'storyTurns',
+      'chatSlots',
+      'activeChatSlot',
+      'chatVariables',
+      'activeDisplayRegexScripts',
+      'globalRegexScripts',
+      'globalHelperScripts',
+      'tableDbStatus',
+      'analyzerStatus',
+      'companionWebStatus',
+      'imBridgeStatus',
+      'managedExtensions',
+      'globalWorldbookNames',
+    ]) {
+      assert.ok(key in b, `bootstrap missing key: ${key}`);
+    }
+
+    // 2. Read-only AGY import availability & execution
+    const avail = await (await fetch(`${base}/api/mode-c/agy-import-available`, { headers: authHeaders })).json();
+    assert.equal(avail.available, true);
+    assert.equal(avail.counts.cards, 1);
+
+    const impRes = await (await fetch(`${base}/api/mode-c/import-from-agy`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({}),
+    })).json();
+    assert.equal(impRes.ok, true);
+    assert.equal(impRes.readOnlySource, true);
+    assert.equal(impRes.cardCount, 1);
+    // Verify source file was NOT modified
+    assert.equal(fs.statSync(srcCardPath).mtimeMs, srcMtimeBefore);
+    assert.equal(fs.readFileSync(srcCardPath, 'utf8'), srcCardJson);
+
+    // 3. Worldbook CRUD
+    const wbCreate = await (await fetch(`${base}/api/rpc`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ action: 'story_app_create_worldbook', params: { name: '城市设定' } }),
+    })).json();
+    assert.ok(!wbCreate.isError);
+    const wbId = wbCreate.structuredContent.createdBook.id;
+
+    const wbReplace = await (await fetch(`${base}/api/rpc`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        action: 'story_app_replace_worldbook',
+        params: {
+          bookId: wbId,
+          entries: [{ uid: '1', comment: '钟楼', keys: ['钟楼'], content: '午夜敲响十三下', enabled: true, constant: false, order: 100 }],
+        },
+      }),
+    })).json();
+    assert.ok(!wbReplace.isError);
+
+    const wbGet = await (await fetch(`${base}/api/rpc`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ action: 'story_app_get_worldbook', params: { bookId: wbId } }),
+    })).json();
+    assert.equal(wbGet.structuredContent.found, true);
+    assert.equal(wbGet.structuredContent.entries.length, 1);
+
+    // 4. Regex CRUD & Upload Chunk & Preview & Fork
+    const rxImp = await (await fetch(`${base}/api/rpc`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        action: 'story_app_import_regex',
+        params: {
+          scope: 'global',
+          json: JSON.stringify([{ scriptName: '测试正则', findRegex: '/foo/g', replaceString: 'bar', placement: [2] }]),
+        },
+      }),
+    })).json();
+    assert.ok(!rxImp.isError);
+
+    const rxList = await (await fetch(`${base}/api/rpc`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ action: 'story_app_get_regexes', params: { scope: 'global' } }),
+    })).json();
+    assert.equal(rxList.structuredContent.regexes.length, 1);
+
+    const chunkRes = await (await fetch(`${base}/api/rpc`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        action: 'story_app_upload_chunk',
+        params: { uploadId: 'up1', chunkIndex: 0, totalChunks: 1, data: '{"ok":true}' },
+      }),
+    })).json();
+    assert.equal(chunkRes.structuredContent.complete, true);
+
+    const forkRes = await (await fetch(`${base}/api/rpc`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ action: 'story_app_prepare_fork', params: { reason: 'test' } }),
+    })).json();
+    assert.ok(forkRes.structuredContent.promptText.includes('续写引导'));
+
+    const cardFe = await (await fetch(`${base}/api/rpc`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ action: 'story_app_get_card_frontend', params: { cardId: 'card-demo' } }),
+    })).json();
+    assert.equal(cardFe.structuredContent.found, true);
+
+    const padRes = await (await fetch(`${base}/api/rpc`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ action: 'story_app_preview_prompt_padding', params: {} }),
+    })).json();
+    assert.equal(padRes.structuredContent.ok, true);
+
+    // 5. Flat Skill folder export & single SKILL.md export
+    const folderExp = await (await fetch(`${base}/api/skill/export-folder`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ skillName: 'tavern-rp-writer' }),
+    })).json();
+    assert.equal(folderExp.ok, true);
+    assert.equal(fs.existsSync(path.join(folderExp.folderPath, 'SKILL.md')), true);
+    assert.equal(fs.existsSync(folderExp.singleMdPath), true);
+    assert.equal(fs.existsSync(folderExp.zipPath), true);
+    // Must be flat 1-level references/ only (no references/presets/)
+    assert.equal(fs.existsSync(path.join(folderExp.folderPath, 'references', 'presets')), false);
+
+    const singleExp = await fetch(`${base}/api/skill/export-single`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ skillName: 'tavern-rp-writer' }),
+    });
+    assert.equal(singleExp.status, 200);
+    assert.ok((singleExp.headers.get('content-type') || '').includes('text/markdown'));
+    const singleText = await singleExp.text();
+    assert.ok(singleText.startsWith('---\nname: tavern-rp-writer\n'));
+    assert.equal(singleText.includes('\r'), false);
+    assert.equal(singleText.includes('<!-- skill-hash'), false);
+
+    // open-folder security check: rejects path traversal outside generated-skills/
+    const badOpen = await fetch(`${base}/api/skill/open-folder`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ folderPath: 'C:\\Windows\\System32' }),
+    });
+    assert.equal(badOpen.status, 403);
+  } finally {
+    await daemon.stop();
+    cleanup(root);
+  }
+});

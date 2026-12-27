@@ -1,0 +1,90 @@
+{
+  "version": 1,
+  "description": "Hot-reloadable UI Automation selector labels (EN / ZH-CN / ZH-TW) for Gemini Desktop App and Gemini Web in Chromium. Edit this file to adapt to UI label changes with zero recompilation.",
+  "maxNodes": 2500,
+  "maxDepth": 24,
+  "matchTimeoutMs": 2500,
+  "input": [
+    "Enter a prompt for Gemini",
+    "Describe a task",
+    "Ask Gemini",
+    "Enter a prompt",
+    "Enter a prompt here",
+    "Type a message",
+    "Message Gemini",
+    "Ask anything",
+    "Prompt",
+    "向 Gemini 提问",
+    "向 Gemini 提問",
+    "描述任务",
+    "描述任務",
+    "输入提示词",
+    "輸入提示詞",
+    "在此输入提示",
+    "在此輸入提示",
+    "请输入消息",
+    "請輸入訊息",
+    "提问",
+    "提問"
+  ],
+  "send": [
+    "Send message",
+    "Submit",
+    "Send",
+    "发送消息",
+    "傳送訊息",
+    "发送",
+    "傳送",
+    "提交"
+  ],
+  "stop": [
+    "Stop generating",
+    "Stop response",
+    "Stop streaming",
+    "Stop",
+    "停止生成",
+    "停止回答",
+    "停止回覆",
+    "停止回复",
+    "停止"
+  ],
+  "copy": [
+    "Copy response",
+    "Copy message",
+    "Copy",
+    "复制回答",
+    "複製回覆",
+    "复制回复",
+    "复制内容",
+    "複製內容",
+    "复制",
+    "複製"
+  ],
+  "newChat": [
+    "New chat",
+    "Start new chat",
+    "New conversation",
+    "新建对话",
+    "新建對話",
+    "发起新对话",
+    "發起新對話",
+    "新对话",
+    "新對話",
+    "新聊天"
+  ],
+  "automationIds": {
+    "input": [],
+    "send": [],
+    "stop": [],
+    "copy": [],
+    "newChat": []
+  },
+  "processHints": [
+    "gemini",
+    "google gemini"
+  ],
+  "browserProcesses": [
+    "chrome",
+    "msedge"
+  ]
+}

@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Tavern Mode C Relay</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <main class="panel">
+    <header class="header">
+      <div class="brand">
+        <span class="brand-mark">T</span>
+        <div>
+          <h1>Tavern Mode C 中继</h1>
+          <p class="subtitle">Gemini Web MV3 DOM Bridge</p>
+        </div>
+      </div>
+      <div class="status-pill" id="statusPill" data-state="disconnected">
+        <span class="status-dot" id="statusDot"></span>
+        <span id="statusText">未连接</span>
+      </div>
+    </header>
+
+    <section class="card notice-card" role="note">
+      <strong>提示：</strong>仅 <strong>Gemini 桌面端应用</strong>支持挂载文件夹（Folder Mounting）。本扩展仅负责网页端纯聊天 DOM 中继，不触碰剪贴板，也不绕过任何登录或验证码检查。
+    </section>
+
+    <section class="card form-card">
+      <div class="field">
+        <label for="portInput">Daemon 端口（127.0.0.1）</label>
+        <input id="portInput" type="number" min="1" max="65535" step="1" placeholder="19876" inputmode="numeric">
+      </div>
+
+      <div class="field">
+        <label for="tokenInput">Bearer Token</label>
+        <div class="token-row">
+          <input id="tokenInput" type="password" placeholder="粘贴启动台打印的令牌" autocomplete="off" spellcheck="false">
+          <button id="toggleTokenBtn" type="button" class="btn btn-ghost btn-sm" title="显示或隐藏令牌">显示</button>
+        </div>
+      </div>
+
+      <div class="primary-actions">
+        <button id="connectBtn" type="button" class="btn btn-primary">连接</button>
+        <button id="saveBtn" type="button" class="btn btn-secondary">保存配置</button>
+      </div>
+    </section>
+
+    <section class="card actions-card">
+      <div class="section-title">快捷操作</div>
+      <div class="action-grid">
+        <button id="probeBtn" type="button" class="btn btn-secondary btn-sm">探测 DOM</button>
+        <button id="importBtn" type="button" class="btn btn-secondary btn-sm">立即导入最新回复</button>
+        <button id="testBtn" type="button" class="btn btn-secondary btn-sm span-2">发送连通检查</button>
+      </div>
+    </section>
+
+    <section class="meta-row">
+      <span id="tabInfo" class="muted">Gemini 标签页：检测中...</span>
+      <span id="pollInfo" class="muted">轮询：—</span>
+    </section>
+
+    <section class="card alert-card hidden" id="alertCard">
+      <div class="alert-title" id="alertTitle">提示</div>
+      <div class="alert-body" id="alertBody"></div>
+    </section>
+
+    <section class="card log-card">
+      <div class="log-header">
+        <span class="section-title">状态输出</span>
+        <button id="clearLogBtn" type="button" class="link-btn">清空</button>
+      </div>
+      <pre id="logOutput" class="log-output">就绪。填写 Daemon 端口与 Bearer Token 后点击“连接”。</pre>
+    </section>
+  </main>
+  <script src="popup.js"></script>
+</body>
+</html>

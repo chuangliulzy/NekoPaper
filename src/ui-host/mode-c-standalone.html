@@ -1,0 +1,230 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Tavern-Gemini-Desktop · Mode C 控制台</title>
+  <script>window.__TAVERN_MODE_C_STANDALONE__ = true;</script>
+  <link rel="stylesheet" href="/__mode_c__/mode-c-panel.css">
+</head>
+<body class="mc-standalone-page">
+  <main class="mc-cockpit">
+    <section class="mc-cockpit-card">
+      <div class="mc-cockpit-header">
+        <div>
+          <h1 class="mc-cockpit-title">Tavern-Gemini-Desktop · Mode C 独立控制台</h1>
+          <div class="mc-muted">零入侵伴侣模式 · 所有规范数据独立存放于 <code>Tavern-Gemini-Desktop/data/</code></div>
+        </div>
+        <div class="mc-row">
+          <button id="sc-theme-btn" class="mc-btn mc-btn-sm" type="button">切换浅色/墨色</button>
+          <button id="sc-refresh-btn" class="mc-btn mc-btn-sm" type="button">刷新状态</button>
+        </div>
+      </div>
+
+      <div class="mc-metric-row" id="sc-metrics">
+        <span class="mc-badge" id="sc-m-stage">状态：空闲</span>
+        <span class="mc-badge" id="sc-m-mode">模式：RP</span>
+        <span class="mc-badge" id="sc-m-transport">传输：手动兜底</span>
+        <span class="mc-badge" id="sc-m-tokens">Token：—</span>
+        <span class="mc-badge" id="sc-m-nonce">turn_nonce：—</span>
+        <span class="mc-badge" id="sc-m-dirty">上下文：干净</span>
+        <span class="mc-badge" id="sc-m-backups">备份：0</span>
+      </div>
+    </section>
+
+    <section class="mc-cockpit-card">
+      <div class="mc-section-title">
+        <span>快捷操作抽屉</span>
+        <span class="mc-badge warn">仅限 Gemini 桌面端支持挂载文件夹</span>
+      </div>
+      <div class="mc-quick-grid">
+        <button class="mc-btn" type="button" data-open-drawer="skill">Skill 写作预设导出</button>
+        <button class="mc-btn" type="button" data-open-drawer="send">手动兜底 / 导入</button>
+        <button class="mc-btn" type="button" data-open-drawer="transport">传输通道配置</button>
+        <button class="mc-btn" type="button" data-open-drawer="dock">窗口停靠与胶囊</button>
+        <button class="mc-btn" type="button" data-open-drawer="guide">5步引导 / UIA探测</button>
+      </div>
+    </section>
+
+    <section class="mc-cockpit-card">
+      <div class="mc-section-title">
+        <span>快速发起本轮演绎 / OOC 讨论</span>
+        <div class="mc-row">
+          <button id="sc-mode-rp" class="mc-btn mc-btn-sm active" type="button">RP</button>
+          <button id="sc-mode-ooc" class="mc-btn mc-btn-sm" type="button">OOC</button>
+        </div>
+      </div>
+      <textarea id="sc-composer" class="mc-textarea" placeholder="输入本轮玩家行动或对话，按 Ctrl+Enter 发送..."></textarea>
+      <div class="mc-row" style="margin-top:8px;">
+        <button id="sc-send-btn" class="mc-btn primary" type="button">发送本轮</button>
+        <button id="sc-reroll-btn" class="mc-btn" type="button">重摇 Reroll</button>
+        <button id="sc-rotate-btn" class="mc-btn" type="button">换新对话续写</button>
+        <button id="sc-cancel-btn" class="mc-btn danger" type="button">取消 / 复位</button>
+      </div>
+    </section>
+
+    <section class="mc-cockpit-card">
+      <div class="mc-section-title">
+        <span>最近故事楼层</span>
+        <span class="mc-muted" id="sc-turns-count">0 层</span>
+      </div>
+      <div class="mc-turn-list" id="sc-turn-list">
+        <div class="mc-muted">暂无楼层记录。你可以先在「Skill」导出写作预设，或直接在上方发起首轮演绎 / 在「兜底」粘贴 Gemini 回复。</div>
+      </div>
+    </section>
+  </main>
+
+  <script src="/__mode_c__/mode-c-shim.js"></script>
+  <script>
+    (function () {
+      'use strict';
+      var themeKey = 'mc_standalone_theme_v1';
+      try {
+        if (localStorage.getItem(themeKey) === 'muji-white') {
+          document.documentElement.setAttribute('data-theme', 'muji-white');
+        }
+      } catch (_e) {}
+
+      var stageLabels = {
+        idle: '空闲',
+        preparing: '准备提示词',
+        writing: '写入文件',
+        writing_file: '写入文件',
+        focusing: '聚焦窗口',
+        dispatching: '聚焦窗口',
+        waiting_reply: '等待回复',
+        reading_reply: '回读解析',
+        committing: '提交MVU',
+        done: '已完成',
+        canceled: '已取消',
+        error: '错误',
+      };
+
+      function byId(id) { return document.getElementById(id); }
+
+      function renderTurns(turns) {
+        var box = byId('sc-turn-list');
+        var count = byId('sc-turns-count');
+        if (!box) return;
+        count.textContent = (turns ? turns.length : 0) + ' 层';
+        box.innerHTML = '';
+        if (!turns || turns.length === 0) {
+          var empty = document.createElement('div');
+          empty.className = 'mc-muted';
+          empty.textContent = '暂无楼层记录。你可以先在「Skill」导出写作预设，或直接在上方发起首轮演绎 / 在「兜底」粘贴 Gemini 回复。';
+          box.appendChild(empty);
+          return;
+        }
+        turns.slice(-24).forEach(function (t, i) {
+          var role = t.role === 'user' ? 'user' : 'assistant';
+          var card = document.createElement('div');
+          card.className = 'mc-turn-item ' + role;
+
+          var head = document.createElement('div');
+          head.className = 'mc-turn-head';
+          var left = document.createElement('span');
+          left.textContent = '#' + (t.index !== undefined ? t.index : i + 1) + ' · ' + (role === 'user' ? '玩家' : 'Gemini');
+          var right = document.createElement('span');
+          right.className = 'mono';
+          right.textContent = t.turnNonce || t.turn_nonce || '';
+          head.appendChild(left);
+          head.appendChild(right);
+
+          var body = document.createElement('div');
+          body.className = 'mc-turn-body';
+          body.textContent = t.content || t.text || t.replyText || '';
+
+          card.appendChild(head);
+          card.appendChild(body);
+          box.appendChild(card);
+        });
+        box.scrollTop = box.scrollHeight;
+      }
+
+      function renderMetrics(state) {
+        if (!state) return;
+        var st = state.stage || (state.pipeline && state.pipeline.stage) || 'idle';
+        byId('sc-m-stage').textContent = '状态：' + (stageLabels[st] || st);
+        byId('sc-m-mode').textContent = '模式：' + String(state.mode || 'rp').toUpperCase();
+        byId('sc-m-transport').textContent = '传输：' + (state.transport || 'manual');
+        var tok = state.tokenEstimate || 0;
+        var thr = state.rotationThreshold || 0;
+        byId('sc-m-tokens').textContent = 'Token：' + (thr ? tok + ' / ' + thr : tok);
+        byId('sc-m-nonce').textContent = 'turn_nonce：' + (state.lastTurnNonce || '—');
+        var dirtyBadge = byId('sc-m-dirty');
+        dirtyBadge.textContent = state.chatDirty ? '上下文：已偏离（建议新对话）' : '上下文：干净';
+        dirtyBadge.className = 'mc-badge ' + (state.chatDirty ? 'warn' : 'ok');
+        byId('sc-m-backups').textContent = '备份：' + (state.backupsCount || 0);
+
+        byId('sc-mode-rp').classList.toggle('active', state.mode !== 'ooc');
+        byId('sc-mode-ooc').classList.toggle('active', state.mode === 'ooc');
+        renderTurns(state.storyTurns || []);
+      }
+
+      window.addEventListener('mode-c:state', function (ev) {
+        renderMetrics(ev.detail && ev.detail.state);
+      });
+
+      byId('sc-theme-btn').addEventListener('click', function () {
+        var isLight = document.documentElement.getAttribute('data-theme') === 'muji-white';
+        if (isLight) {
+          document.documentElement.removeAttribute('data-theme');
+          try { localStorage.setItem(themeKey, 'warm-ink'); } catch (_e) {}
+        } else {
+          document.documentElement.setAttribute('data-theme', 'muji-white');
+          try { localStorage.setItem(themeKey, 'muji-white'); } catch (_e) {}
+        }
+      });
+
+      byId('sc-refresh-btn').addEventListener('click', function () {
+        if (window.__TAVERN_MODE_C__) window.__TAVERN_MODE_C__.refresh();
+      });
+
+      document.querySelectorAll('[data-open-drawer]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          if (window.__TAVERN_MODE_C__) {
+            window.__TAVERN_MODE_C__.openDrawer(btn.getAttribute('data-open-drawer'));
+          }
+        });
+      });
+
+      byId('sc-mode-rp').addEventListener('click', function () {
+        if (window.__TAVERN_MODE_C__) window.__TAVERN_MODE_C__.setMode('rp');
+      });
+      byId('sc-mode-ooc').addEventListener('click', function () {
+        if (window.__TAVERN_MODE_C__) window.__TAVERN_MODE_C__.setMode('ooc');
+      });
+
+      function doSend() {
+        var ta = byId('sc-composer');
+        var text = (ta.value || '').trim();
+        if (!text || !window.__TAVERN_MODE_C__) return;
+        Promise.resolve(window.__TAVERN_MODE_C__.send(text, 'send')).then(function () {
+          ta.value = '';
+        });
+      }
+
+      byId('sc-send-btn').addEventListener('click', doSend);
+      byId('sc-composer').addEventListener('keydown', function (e) {
+        if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+          e.preventDefault();
+          doSend();
+        }
+      });
+      byId('sc-reroll-btn').addEventListener('click', function () {
+        if (window.__TAVERN_MODE_C__) window.__TAVERN_MODE_C__.send('', 'reroll');
+      });
+      byId('sc-rotate-btn').addEventListener('click', function () {
+        if (window.__TAVERN_MODE_C__) window.__TAVERN_MODE_C__.rotate('manual_rotate');
+      });
+      byId('sc-cancel-btn').addEventListener('click', function () {
+        if (window.__TAVERN_MODE_C__) window.__TAVERN_MODE_C__.cancel();
+      });
+
+      if (window.__TAVERN_MODE_C__) {
+        renderMetrics(window.__TAVERN_MODE_C__.getState());
+      }
+    })();
+  </script>
+</body>
+</html>

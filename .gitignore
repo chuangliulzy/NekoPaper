@@ -1,0 +1,22 @@
+# Dependencies
+node_modules/
+
+# Runtime data, personal cards, lorebooks, story logs, tokens, browser profiles
+data/
+relay-folder/
+
+# Local build caches & archives
+*.tmp
+*.log
+*.zip
+
+# OS / editor artifacts
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Local handoff notes & personal skill drafts
+HANDOFF.md
+SESSION_HANDOFF.md
+generated-skills/tavern-rp-writer-merged/
