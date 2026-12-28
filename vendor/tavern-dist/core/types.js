@@ -323,7 +323,7 @@ export function createDefaultConfig() {
         plannerLeaseMaxTurns: 8,
         plannerLeaseMaxContextTokens: 100000,
         enhancedSubagentAcknowledged: false,
-        uiTheme: 'warm-ink',
+        uiTheme: 'muji-white',
         uiScale: 100,
         proseFontSize: 14,
         proseLineHeight: 1.7,

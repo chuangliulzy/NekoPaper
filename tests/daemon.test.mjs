@@ -1095,3 +1095,44 @@ test('helper scripts filter disabled entries, preserve synthetic IDs, cache via 
     cleanup(root);
   }
 });
+
+test('fresh daemon defaults uiTheme to muji-white and allows switching to warm-ink', async () => {
+  const root = makeTempDir();
+  const dataDir = path.join(root, 'data');
+  const daemon = await createModeCDaemon({
+    dataDir,
+    port: 0,
+    token: 'theme-test-token',
+    winBridgeExePath: path.join(root, 'missing-bridge.exe'),
+  });
+  const started = await daemon.start();
+  const base = started.url;
+  const authHeaders = {
+    Authorization: 'Bearer theme-test-token',
+    'Content-Type': 'application/json',
+  };
+
+  async function rpc(action, params = {}) {
+    const res = await fetch(`${base}/api/rpc`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ action, params }),
+    });
+    assert.equal(res.status, 200);
+    return res.json();
+  }
+
+  try {
+    const boot = (await rpc('story_app_bootstrap')).structuredContent;
+    assert.equal(boot.config.uiTheme, 'muji-white');
+
+    const toDark = (await rpc('story_app_update_config', { uiTheme: 'warm-ink' })).structuredContent;
+    assert.equal(toDark.config.uiTheme, 'warm-ink');
+
+    const toLight = (await rpc('story_app_update_config', { uiTheme: 'muji-white' })).structuredContent;
+    assert.equal(toLight.config.uiTheme, 'muji-white');
+  } finally {
+    await daemon.stop();
+    cleanup(root);
+  }
+});

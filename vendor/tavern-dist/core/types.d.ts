@@ -782,7 +782,7 @@ export interface TavernConfig {
     plannerLeaseMaxContextTokens?: number;
     /** Whether the user has acknowledged the one-time risk notice for the enhanced subagent suite */
     enhancedSubagentAcknowledged?: boolean;
-    /** UI visual theme ('warm-ink' dark default or 'muji-white' light notebook) */
+    /** UI visual theme ('muji-white' light notebook default or 'warm-ink' dark) */
     uiTheme?: 'warm-ink' | 'muji-white';
     /** UI visual scale percentage (80 - 130, default 100) */
     uiScale?: number;

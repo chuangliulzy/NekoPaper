@@ -561,7 +561,7 @@ export function AppView() {
   const composerTextRef = useRef<string>('');
   const [data, setData] = useState<BootstrapData | null>(null);
   useEffect(() => {
-    const theme = data?.config.uiTheme === 'muji-white' ? 'muji-white' : 'warm-ink';
+    const theme = data?.config.uiTheme === 'warm-ink' ? 'warm-ink' : 'muji-white';
     document.documentElement.dataset.theme = theme;
     const meta = document.querySelector('meta[name="theme-color"]');
     if (meta) {
@@ -3683,7 +3683,7 @@ export function AppView() {
       }
     };
     return (
-      <div className="app-shell is-companion-web companion-pair-screen">
+      <div className="app-shell is-companion-web companion-pair-screen" data-theme="muji-white">
         <form className="card-box companion-pair-box" onSubmit={(e) => void submitPair(e)}>
           <div className="row" style={{ justifyContent: 'flex-start', gap: 10 }}>
             <img src="/icon.svg" alt="TavernInAGY" style={{ width: 38, height: 38, borderRadius: 8 }} />
@@ -3724,7 +3724,7 @@ export function AppView() {
 
   if (!data || data.panelPreview) {
     return (
-      <div className="app-shell">
+      <div className="app-shell" data-theme={data?.config.uiTheme === 'warm-ink' ? 'warm-ink' : 'muji-white'}>
         <div className="card-box">
           <strong>{activeCard?.name || 'TavernInAGY'}</strong>
           <div className="muted">{statusMsg}</div>
@@ -3818,7 +3818,7 @@ export function AppView() {
       }
     }
   }
-  const uiTheme: 'warm-ink' | 'muji-white' = data.config.uiTheme === 'muji-white' ? 'muji-white' : 'warm-ink';
+  const uiTheme: 'warm-ink' | 'muji-white' = data.config.uiTheme === 'warm-ink' ? 'warm-ink' : 'muji-white';
   const uiScale = Math.max(80, Math.min(130, draftUiScale ?? data.config.uiScale ?? 100));
   const proseFontSize = Math.max(12, Math.min(22, draftFontSize ?? data.config.proseFontSize ?? 14));
   const proseLineHeight = Math.max(1.4, Math.min(2.2, draftLineHeight ?? data.config.proseLineHeight ?? 1.7));
@@ -5991,7 +5991,7 @@ export function AppView() {
                       setDraftFontSize(null);
                       setDraftLineHeight(null);
                       callTool('story_app_update_config', {
-                        uiTheme: 'warm-ink',
+                        uiTheme: 'muji-white',
                         uiScale: 100,
                         proseFontSize: 14,
                         proseLineHeight: 1.7,
@@ -6014,8 +6014,8 @@ export function AppView() {
                       })
                     }
                   >
-                    <option value="warm-ink">暖墨暗色 (Warm Ink)</option>
                     <option value="muji-white">无印手账白 (MUJI Notebook)</option>
+                    <option value="warm-ink">暖墨暗色 (Warm Ink)</option>
                   </select>
                 </div>
                 <div className="row">

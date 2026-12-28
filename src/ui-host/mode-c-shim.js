@@ -1171,7 +1171,7 @@
     var bodyTheme = document.body && document.body.getAttribute('data-theme');
     var shell = document.querySelector('.app-shell');
     var shellTheme = shell && shell.getAttribute('data-theme');
-    var activeTheme = shellTheme || bodyTheme || htmlTheme || '';
+    var activeTheme = shellTheme || bodyTheme || htmlTheme || 'muji-white';
     var targetTitleColor = activeTheme === 'muji-white' ? '#f5f2eb' : '#141210';
     var themeMeta = document.getElementById('mc-theme-color') || document.querySelector('meta[name="theme-color"]');
     if (themeMeta && themeMeta.getAttribute('content') !== targetTitleColor) {
