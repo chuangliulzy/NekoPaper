@@ -2,8 +2,20 @@
 node_modules/
 
 # Runtime data, personal cards, lorebooks, story logs, tokens, browser profiles
-data/
-relay-folder/
+# Keep empty directory skeletons in Git so users can mount relay-folder/ right after clone
+data/*
+!data/.gitkeep
+relay-folder/*
+!relay-folder/.gitkeep
+!relay-folder/to_gemini/
+!relay-folder/from_gemini/
+!relay-folder/archive/
+relay-folder/to_gemini/*
+!relay-folder/to_gemini/.gitkeep
+relay-folder/from_gemini/*
+!relay-folder/from_gemini/.gitkeep
+relay-folder/archive/*
+!relay-folder/archive/.gitkeep
 
 # Local build caches & archives
 *.tmp

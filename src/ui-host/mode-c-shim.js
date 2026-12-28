@@ -1669,6 +1669,19 @@
             disabled: Boolean(appState.busy.folder),
             onClick: function () { void actionSaveFolder(folderPathInput.value); },
           }),
+          el('button', {
+            type: 'button',
+            className: 'mc-btn mc-btn-sm',
+            textContent: '复制路径',
+            title: '复制目录路径，方便粘贴到 Gemini Desktop 的 Connected folders 窗口',
+            onClick: function () {
+              var p = (folderPathInput.value || defaultRelayPath || '').trim();
+              if (!p) { toast('当前没有可复制的路径', 'warn'); return; }
+              void copyText(p).then(function (ok) {
+                toast(ok ? '已复制目录路径，可直接粘贴到 Gemini 挂载' : '复制失败，请手动选中复制', ok ? 'ok' : 'warn');
+              });
+            },
+          }),
         ]),
       ]),
     ]);

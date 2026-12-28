@@ -160,9 +160,9 @@ npm start
 > Gemini Desktop 的 **Upload skill** 接收的是**文件夹**或**单个 `SKILL.md` 文件**，**不要**直接上传 `.zip` 压缩包。后续你在 NekoPaper 右上角「Skill」面板里调整过选项或角色摘要后，点 **「导出文件夹（推荐）」** 重新覆盖上传即可。
 
 #### 第 4 步：挂载通信目录并开始演绎
-1. 在 Gemini Desktop 切换到 **`Task`** 模式，打开 **`Connected folders`**，挂载项目根目录下的 **`relay-folder/`**（确保它位于纯本地磁盘，而非 OneDrive 等云盘同步目录内）。
-2. 在 NekoPaper 面板的 **「连接与目录」** 中启用该 `relay-folder/` 目录，导入你的角色卡、预设与世界书。
-3. 在输入框里发话，NekoPaper 会自动打包 `turn_bundle.md` 并通过原生桥接触发 `@tavern-rp-writer`，几秒后沉浸正文就会自动回传落盘并渲染在纸面阅读器中。
+1. 仓库已预置好空的 **`relay-folder/`** 目录结构（内含 `to_gemini/`、`from_gemini/`、`archive/`），无需手动新建。你可以在 NekoPaper 面板的 **「⋯ → 传输与目录」** 中点 **「复制路径」** 一键复制本机 `relay-folder/` 绝对路径（确保仓库位于纯本地磁盘，而非 OneDrive 等云盘同步目录内）。
+2. 在 Gemini Desktop 切换到 **`Task`** 模式，打开 **`Connected folders`**，直接粘贴路径或选中项目根目录下的 **`relay-folder/`** 完成挂载。
+3. 在 NekoPaper 面板导入你的角色卡、预设与世界书，在输入框发话后，NekoPaper 会自动打包 `turn_bundle.md` 并通过原生桥接触发 `@tavern-rp-writer`，几秒后沉浸正文就会自动回传落盘并渲染在纸面阅读器中。
 
 ---
 
@@ -195,8 +195,8 @@ npm run build:win-bridge # 重新编译 Windows 原生窗口桥接器 native/Gem
 | `native/` · `bin/` | C# Windows UIA 窗口桥接源码与预编译可执行文件 | ✅ |
 | `assets/` | NekoPaper 品牌图标与架构图资源 | ✅ |
 | `tests/` | 守护进程、提示词转换与 Skill 打包单元测试 | ✅ |
-| `data/` | 本地运行数据（角色卡、世界书、存档、Token 与浏览器配置） | ❌ |
-| `relay-folder/` | 与 Gemini Desktop `Connected folders` 通信的本地交换目录 | ❌ |
+| `data/` | 本地运行数据目录（仓库仅留空目录骨架，内部角色卡、存档与配置不入库） | 仅空目录 |
+| `relay-folder/` | 与 Gemini Desktop `Connected folders` 通信目录（仓库预置空目录骨架，克隆后可直接挂载） | 仅空目录 |
 
 ---
 
