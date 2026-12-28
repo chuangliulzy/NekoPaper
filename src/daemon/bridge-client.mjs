@@ -3,6 +3,95 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import readline from 'node:readline';
 
+const REGULAR_BROWSER_TITLE_RE =
+  /(?:-\s*(?:Google\s*Chrome|Microsoft[\s\u200b\u200c\u200d\ufeff]*Edge)\b|和另外\s*\d+\s*个页面|and\s+\d+\s+more\s+pages|GitHub|chuangliulzy\/NekoPaper)/i;
+
+const STANDALONE_COMPANION_TITLE_RE =
+  /^(?:NekoPaper|TavernInAGY|Tavern Mode C|Tavern-Gemini)(?:\s*[·\-—]\s*(?:Mode C|Standalone|伴侣面板))?$/i;
+
+const COMPANION_OR_REPO_NOISE_RE =
+  /NekoPaper|TavernInAGY|Tavern Mode C|Tavern-Gemini|GitHub/i;
+
+export function isRegularBrowserWindowTitle(title) {
+  return REGULAR_BROWSER_TITLE_RE.test(String(title || '').trim());
+}
+
+/**
+ * Matches ONLY our standalone `--app` window (supports BOTH Google Chrome & Microsoft Edge),
+ * and strictly rejects normal multi-tab Chrome/Edge browser windows (even when viewing
+ * github.com/chuangliulzy/NekoPaper or any tab whose title contains "NekoPaper").
+ */
+export function isStandaloneCompanionWindow(win) {
+  if (!win || typeof win !== 'object') return false;
+  const title = String(win.title || '').trim();
+  if (!title) return false;
+  if (isRegularBrowserWindowTitle(title)) return false;
+  const proc = String(win.processName || '').toLowerCase();
+  const isChromiumApp = Boolean(win.isBrowser) || proc === 'chrome' || proc === 'msedge';
+  if (!isChromiumApp) return false;
+  return STANDALONE_COMPANION_TITLE_RE.test(title);
+}
+
+/**
+ * Resolves our standalone NekoPaper companion window across Chrome and Edge.
+ * Priority: exact launched PID -> newly spawned matching browser process -> any standalone app window.
+ */
+export function resolveCompanionWindow(wins, { preferredHwnd, preferredPid, preferredProcess, excludeHwnds, targetHwnd } = {}) {
+  const list = Array.isArray(wins) ? wins : [];
+  const excluded = excludeHwnds instanceof Set ? excludeHwnds : new Set(excludeHwnds || []);
+  const targetNum = Number(targetHwnd) || 0;
+  const prefHwndNum = Number(preferredHwnd) || 0;
+  const prefPidNum = Number(preferredPid) || 0;
+  const prefProc = String(preferredProcess || '').toLowerCase();
+
+  const candidates = list.filter((w) => {
+    const h = Number(w?.hwnd) || 0;
+    if (!h || h === targetNum) return false;
+    return isStandaloneCompanionWindow(w);
+  });
+  if (candidates.length === 0) return null;
+
+  if (prefHwndNum) {
+    const exactHwnd = candidates.find((w) => Number(w.hwnd) === prefHwndNum);
+    if (exactHwnd) return exactHwnd;
+  }
+  if (prefPidNum) {
+    const exactPid = candidates.find((w) => Number(w.pid) === prefPidNum);
+    if (exactPid) return exactPid;
+  }
+  const fresh = candidates.filter((w) => !excluded.has(Number(w.hwnd)));
+  if (prefProc) {
+    const freshSameProc = fresh.find((w) => String(w.processName || '').toLowerCase() === prefProc);
+    if (freshSameProc) return freshSameProc;
+    const anySameProc = candidates.find((w) => String(w.processName || '').toLowerCase() === prefProc);
+    if (anySameProc) return anySameProc;
+  }
+  return fresh[0] || candidates[0] || null;
+}
+
+/**
+ * Resolves the target Gemini window strictly:
+ * 1. Native Gemini Desktop process (highest priority, never a regular browser).
+ * 2. Fallback: browser Gemini web window ONLY if title is genuinely Gemini and NOT NekoPaper/GitHub.
+ */
+export function resolveGeminiTargetWindow(wins) {
+  const list = Array.isArray(wins) ? wins : [];
+  const nativeGemini =
+    list.find((w) => w && w.isGeminiProcess && w.isLikelyMainGemini) ||
+    list.find((w) => w && w.isGeminiProcess && !w.isToolWindow);
+  if (nativeGemini) return nativeGemini;
+
+  return (
+    list.find((w) => {
+      if (!w || !w.isLikelyMainGemini) return false;
+      if (isStandaloneCompanionWindow(w)) return false;
+      const title = String(w.title || '');
+      if (COMPANION_OR_REPO_NOISE_RE.test(title)) return false;
+      return /\bGemini\b/i.test(title);
+    }) || null
+  );
+}
+
 const DEFAULT_CMD_TIMEOUT_MS = 12_000;
 const EXT_HEARTBEAT_TTL_MS = 25_000;
 
@@ -197,32 +286,34 @@ export class BridgeClient extends EventEmitter {
     let resolvedTarget = toNum(targetHwnd);
     let resolvedCompanion = toNum(companionHwnd);
 
-    // Auto-resolve target Gemini main window & our own TavernInAGY companion window
+    // Auto-resolve target Gemini main window & our own NekoPaper standalone app window (Chrome or Edge)
     if (!resolvedTarget || !resolvedCompanion) {
       const listRes = await this.listWindows();
       const wins = Array.isArray(listRes?.windows) ? listRes.windows : [];
       if (!resolvedTarget && wins.length > 0) {
-        const gemWin =
-          wins.find((w) => w.isGeminiProcess && w.isLikelyMainGemini) ||
-          wins.find((w) => w.isLikelyMainGemini && !/NekoPaper|TavernInAGY|Tavern Mode C|Tavern-Gemini/i.test(w.title || '')) ||
-          wins.find((w) => !/NekoPaper|TavernInAGY|Tavern Mode C|Tavern-Gemini/i.test(w.title || ''));
+        const gemWin = resolveGeminiTargetWindow(wins);
         if (gemWin) resolvedTarget = toNum(gemWin.hwnd);
       }
       if (!resolvedCompanion && wins.length > 0) {
-        const selfWin = wins.find(
-          (w) =>
-            toNum(w.hwnd) !== resolvedTarget &&
-            /NekoPaper|TavernInAGY|Tavern Mode C|Tavern-Gemini/i.test(w.title || ''),
-        );
+        const selfWin = resolveCompanionWindow(wins, { targetHwnd: resolvedTarget });
         if (selfWin) resolvedCompanion = toNum(selfWin.hwnd);
+      }
+    } else if (resolvedCompanion) {
+      // Safety guard: refuse to dock a normal daily Chrome/Edge browser window by mistake
+      const listRes = await this.listWindows();
+      const wins = Array.isArray(listRes?.windows) ? listRes.windows : [];
+      const matched = wins.find((w) => toNum(w.hwnd) === resolvedCompanion);
+      if (matched && !isStandaloneCompanionWindow(matched)) {
+        const safeSelf = resolveCompanionWindow(wins, { targetHwnd: resolvedTarget });
+        resolvedCompanion = safeSelf ? toNum(safeSelf.hwnd) : null;
       }
     }
 
     if (!resolvedTarget) {
-      return { ok: false, error: '未找到 Gemini 主窗口。请先打开 Gemini 桌面端或浏览器 Gemini 标签页，再点击「列出窗口」。' };
+      return { ok: false, error: '未找到 Gemini 主窗口。请先打开 Gemini 桌面端，再点击「列出窗口」。' };
     }
     if (!resolvedCompanion) {
-      return { ok: false, error: '未自动识别到 TavernInAGY 伴随窗口 HWND，请确认伴随窗处于打开且标题含 TavernInAGY 的状态。' };
+      return { ok: false, error: '未识别到独立的 NekoPaper 应用窗口（已自动忽略日常 Chrome/Edge 浏览窗口），请确认通过 npm start 启动独立窗口。' };
     }
 
     if (action === 'snap') {

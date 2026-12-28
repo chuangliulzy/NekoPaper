@@ -7,6 +7,12 @@ import { detectCloudSyncPath, resolveIsolatedDataDir, TAVERN_IN_AGY_ROOT } from 
 import { ModeCStateMachine } from '../src/daemon/state-machine.mjs';
 import { FolderChannel, parseReplyEnvelope } from '../src/daemon/folder-channel.mjs';
 import { createModeCDaemon, injectModeCIntoHtml } from '../src/daemon/server.mjs';
+import {
+  isRegularBrowserWindowTitle,
+  isStandaloneCompanionWindow,
+  resolveCompanionWindow,
+  resolveGeminiTargetWindow,
+} from '../src/daemon/bridge-client.mjs';
 
 function makeTempDir(prefix = 'tavern-mode-c-test-') {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -735,4 +741,97 @@ test('companion inbox auto-recovers stale WAL/error turn instead of deadlocking,
     await daemon.stop();
     cleanup(root);
   }
+});
+
+test('window resolution supports both Chrome and Edge standalone apps and never docks daily browser tabs', () => {
+  const dailyEdgeGitHub = {
+    hwnd: 1001,
+    pid: 20580,
+    title: 'chuangliulzy/NekoPaper: Standalone MUJI-paper Gemini Desktop companion 和另外 13 个页面 - 个人 - Microsoft\u200b Edge',
+    processName: 'msedge',
+    isBrowser: true,
+    isGeminiProcess: false,
+    isLikelyMainGemini: true, // Note: native bridge sets this true because title contains "Gemini"
+  };
+  const dailyChromeTab = {
+    hwnd: 1002,
+    pid: 21000,
+    title: 'NekoPaper - Google Chrome',
+    processName: 'chrome',
+    isBrowser: true,
+    isGeminiProcess: false,
+    isLikelyMainGemini: false,
+  };
+  const nativeGemini = {
+    hwnd: 2001,
+    pid: 4056,
+    title: 'Gemini',
+    processName: 'Gemini',
+    isBrowser: false,
+    isGeminiProcess: true,
+    isLikelyMainGemini: true,
+  };
+  const chromeApp = {
+    hwnd: 3001,
+    pid: 24868,
+    title: 'NekoPaper',
+    processName: 'chrome',
+    isBrowser: true,
+    isGeminiProcess: false,
+    isLikelyMainGemini: false,
+  };
+  const edgeApp = {
+    hwnd: 3002,
+    pid: 16404,
+    title: 'NekoPaper',
+    processName: 'msedge',
+    isBrowser: true,
+    isGeminiProcess: false,
+    isLikelyMainGemini: false,
+  };
+
+  // Daily Chrome/Edge tabs must NEVER be treated as standalone NekoPaper app windows
+  assert.equal(isRegularBrowserWindowTitle(dailyEdgeGitHub.title), true);
+  assert.equal(isRegularBrowserWindowTitle(dailyChromeTab.title), true);
+  assert.equal(isStandaloneCompanionWindow(dailyEdgeGitHub), false);
+  assert.equal(isStandaloneCompanionWindow(dailyChromeTab), false);
+
+  // Both Chrome --app and Edge --app standalone windows MUST be recognized cleanly
+  assert.equal(isStandaloneCompanionWindow(chromeApp), true);
+  assert.equal(isStandaloneCompanionWindow(edgeApp), true);
+
+  // Scenario 1: Daily Edge is open on GitHub NekoPaper + Chrome app launched
+  const winsChromeLaunch = [dailyEdgeGitHub, dailyChromeTab, nativeGemini, chromeApp];
+  assert.equal(resolveGeminiTargetWindow(winsChromeLaunch)?.hwnd, nativeGemini.hwnd);
+  assert.equal(
+    resolveCompanionWindow(winsChromeLaunch, {
+      preferredPid: chromeApp.pid,
+      preferredProcess: 'chrome',
+      excludeHwnds: new Set([dailyEdgeGitHub.hwnd, dailyChromeTab.hwnd]),
+    })?.hwnd,
+    chromeApp.hwnd,
+  );
+
+  // Scenario 2: Daily Edge is open on GitHub NekoPaper + Edge --app launched
+  const winsEdgeLaunch = [dailyEdgeGitHub, nativeGemini, edgeApp];
+  assert.equal(resolveGeminiTargetWindow(winsEdgeLaunch)?.hwnd, nativeGemini.hwnd);
+  assert.equal(
+    resolveCompanionWindow(winsEdgeLaunch, {
+      preferredPid: edgeApp.pid,
+      preferredProcess: 'msedge',
+      excludeHwnds: new Set([dailyEdgeGitHub.hwnd]),
+    })?.hwnd,
+    edgeApp.hwnd,
+  );
+
+  // Scenario 3: Both Chrome app and Edge app open; preferredProcess/PID selects the exact launched one
+  const winsBoth = [dailyEdgeGitHub, nativeGemini, chromeApp, edgeApp];
+  assert.equal(resolveCompanionWindow(winsBoth, { preferredProcess: 'msedge' })?.hwnd, edgeApp.hwnd);
+  assert.equal(resolveCompanionWindow(winsBoth, { preferredProcess: 'chrome' })?.hwnd, chromeApp.hwnd);
+
+  // Scenario 4: Native Gemini is closed, only daily Edge showing GitHub NekoPaper (contains "Gemini") is open
+  // Must NOT mistakenly treat GitHub NekoPaper browser tab as Gemini target or NekoPaper companion!
+  const winsNoGemini = [dailyEdgeGitHub, dailyChromeTab, edgeApp];
+  assert.equal(resolveGeminiTargetWindow(winsNoGemini), null);
+  assert.equal(resolveCompanionWindow([dailyEdgeGitHub, dailyChromeTab]), null);
 });

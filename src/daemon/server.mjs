@@ -186,6 +186,7 @@ export async function createModeCDaemon(overrides = {}) {
   let actualPort = config.port;
   let companionInboxTimer = null;
   let companionDispatchBusy = false;
+  let registeredCompanionHwnd = null;
 
   function stopAutoReadback() {
     if (autoReadbackTimer) {
@@ -943,6 +944,9 @@ export async function createModeCDaemon(overrides = {}) {
         sendJson(req, res, 200, { ...listRes, state: getFullState() });
         return;
       }
+      if (body.companionHwnd) {
+        registeredCompanionHwnd = body.companionHwnd;
+      }
       const nextDock = {
         mode: action === 'free' || action === 'undock' ? 'detached' : action === 'pill' ? 'pill' : 'dock',
         ...(body.targetHwnd !== undefined ? { targetHwnd: body.targetHwnd } : {}),
@@ -952,7 +956,7 @@ export async function createModeCDaemon(overrides = {}) {
       const resBridge = await bridge.dockControl({
         action,
         targetHwnd: body.targetHwnd ?? stateMachine.state.dock.targetHwnd,
-        companionHwnd: body.companionHwnd,
+        companionHwnd: body.companionHwnd ?? registeredCompanionHwnd,
         side: body.side ?? stateMachine.state.dock.side,
         sidebarWidth: body.sidebarWidth,
       });

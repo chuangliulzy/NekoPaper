@@ -12,6 +12,10 @@ import http from 'node:http';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import {
+  resolveCompanionWindow,
+  resolveGeminiTargetWindow,
+} from '../src/daemon/bridge-client.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -205,7 +209,9 @@ function ensureChromiumWarmTheme(profileDir, isEdge = false) {
 }
 
 function openAppWindow(url) {
-  if (NO_BROWSER) return '已按 --no-browser 跳过自动打开浏览器';
+  if (NO_BROWSER) {
+    return { info: '已按 --no-browser 跳过自动打开浏览器', pid: null, processName: null, isEdge: false };
+  }
   const candidates = findBrowserCandidates();
   if (candidates.length > 0) {
     const chosen = candidates[0];
@@ -233,14 +239,19 @@ function openAppWindow(url) {
     }
     const child = spawn(chosen.bin, browserArgs, { detached: true, stdio: 'ignore' });
     child.unref();
-    return `${chosen.name} 应用窗口（独立配置目录）`;
+    return {
+      info: `${chosen.name} 应用窗口（独立配置目录）`,
+      pid: child.pid ?? null,
+      processName: isEdge ? 'msedge' : 'chrome',
+      isEdge,
+    };
   }
   if (process.platform === 'win32') {
     const child = spawn('cmd.exe', ['/c', 'start', '', url], { detached: true, stdio: 'ignore' });
     child.unref();
-    return '系统默认浏览器';
+    return { info: '系统默认浏览器', pid: null, processName: null, isEdge: false };
   }
-  return '请手动打开浏览器访问上述地址';
+  return { info: '请手动打开浏览器访问上述地址', pid: null, processName: null, isEdge: false };
 }
 
 function parseUrlFromOutput(text) {
@@ -350,19 +361,23 @@ function applyDwmCaptionTint(hwnd, { isEdge = false, captionBgr = 0x00EBF2F5, te
   });
 }
 
-async function autoDockToGemini(port, token) {
+async function autoDockToGemini(port, token, launchMeta = {}) {
   if (process.platform !== 'win32' || NO_BROWSER || !exists(BRIDGE_EXE)) return;
-  const maxAttempts = 10;
+  const preExistingHwnds = launchMeta.preExistingHwnds instanceof Set ? launchMeta.preExistingHwnds : new Set();
+  const maxAttempts = 12;
   for (let i = 0; i < maxAttempts; i++) {
     await new Promise((r) => setTimeout(r, i === 0 ? 1200 : 700));
     const listRes = await postJson(port, token, '/api/mode-c/dock', { action: 'list' });
     const wins = Array.isArray(listRes?.windows) ? listRes.windows : [];
     if (wins.length === 0) continue;
 
-    const gemWin =
-      wins.find((w) => w.isGeminiProcess && w.isLikelyMainGemini) ||
-      wins.find((w) => w.isLikelyMainGemini && !/NekoPaper|TavernInAGY|Tavern Mode C|Tavern-Gemini/i.test(w.title || ''));
-    const selfWin = wins.find((w) => /NekoPaper|TavernInAGY|Tavern Mode C|Tavern-Gemini/i.test(w.title || ''));
+    const gemWin = resolveGeminiTargetWindow(wins);
+    const selfWin = resolveCompanionWindow(wins, {
+      preferredPid: launchMeta.pid,
+      preferredProcess: launchMeta.processName,
+      excludeHwnds: preExistingHwnds,
+      targetHwnd: gemWin?.hwnd,
+    });
 
     if (!selfWin) continue;
     const isEdgeWin = String(selfWin.processName || '').toLowerCase() === 'msedge';
@@ -379,7 +394,7 @@ async function autoDockToGemini(port, token) {
       companionHwnd: selfWin.hwnd,
     });
     if (dockRes?.bridgeResult?.ok) {
-      console.log(`[启动器] 已自动磁吸贴靠到 Gemini 窗口：${gemWin.title || gemWin.hwnd}`);
+      console.log(`[启动器] 已自动磁吸贴靠到 Gemini 窗口：${gemWin.title || gemWin.hwnd}（伴侣载体：${selfWin.processName}）`);
     } else {
       console.log('[启动器] 自动磁吸未生效，可稍后在「⋯ → 贴靠设置」手动贴靠。');
     }
@@ -453,11 +468,22 @@ async function main() {
 
   const ready = await waitForServer(activePort, activeToken);
   const url = `http://127.0.0.1:${activePort}/#token=${encodeURIComponent(activeToken)}`;
-  const browserInfo = ready ? openAppWindow(url) : '等待服务超时，未自动弹窗（请查看上方日志）';
+  // Snapshot existing browser window HWNDs BEFORE spawning our standalone app window
+  // so daily Chrome/Edge windows can never be mistaken for our new NekoPaper window.
+  const preExistingHwnds = new Set();
+  if (ready && !NO_BROWSER && process.platform === 'win32' && exists(BRIDGE_EXE)) {
+    const preList = await postJson(activePort, activeToken, '/api/mode-c/dock', { action: 'list' });
+    for (const w of Array.isArray(preList?.windows) ? preList.windows : []) {
+      if (w?.hwnd) preExistingHwnds.add(Number(w.hwnd));
+    }
+  }
+  const launch = ready
+    ? openAppWindow(url)
+    : { info: '等待服务超时，未自动弹窗（请查看上方日志）', pid: null, processName: null, isEdge: false };
   summaryPrinted = true;
-  printSummary({ port: activePort, token: activeToken, url, browserInfo });
+  printSummary({ port: activePort, token: activeToken, url, browserInfo: launch.info });
   if (ready && !NO_BROWSER) {
-    void autoDockToGemini(activePort, activeToken);
+    void autoDockToGemini(activePort, activeToken, { ...launch, preExistingHwnds });
   }
 }
 
