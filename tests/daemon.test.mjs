@@ -835,3 +835,88 @@ test('window resolution supports both Chrome and Edge standalone apps and never 
   assert.equal(resolveGeminiTargetWindow(winsNoGemini), null);
   assert.equal(resolveCompanionWindow([dailyEdgeGitHub, dailyChromeTab]), null);
 });
+
+test('story_app_user_personas supports reading, editing name/description, creating, switching, deleting, and prompt injection', async () => {
+  const root = makeTempDir();
+  const dataDir = path.join(root, 'data');
+  const daemon = await createModeCDaemon({
+    dataDir,
+    port: 0,
+    token: 'persona-test-token',
+    winBridgeExePath: path.join(root, 'missing-bridge.exe'),
+  });
+  const started = await daemon.start();
+  const base = started.url;
+  const authHeaders = {
+    Authorization: 'Bearer persona-test-token',
+    'Content-Type': 'application/json',
+  };
+
+  async function callPersona(params = {}) {
+    const res = await fetch(`${base}/api/rpc`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ action: 'story_app_user_personas', params }),
+    });
+    assert.equal(res.status, 200);
+    return res.json();
+  }
+
+  try {
+    // 1. Read default persona snapshot with revision
+    const initial = await callPersona();
+    assert.ok(!initial.isError);
+    const snap1 = initial.structuredContent;
+    assert.equal(snap1.activeId, 'original');
+    assert.equal(snap1.profiles[0].name, 'User');
+    assert.ok(typeof snap1.revision === 'string' && snap1.revision.length > 10);
+
+    // 2. Edit default persona name & description
+    const edited = await callPersona({
+      change: { type: 'edit', id: 'original', name: '林川', description: '大二转学生，性格温和但嘴硬。' },
+      revision: snap1.revision,
+    });
+    assert.ok(!edited.isError);
+    const snap2 = edited.structuredContent;
+    assert.equal(snap2.profiles[0].name, '林川');
+    assert.equal(snap2.profiles[0].description, '大二转学生，性格温和但嘴硬。');
+    assert.notEqual(snap2.revision, snap1.revision);
+
+    // 3. Create a second persona (auto-activates) and confirm prompt compiler uses new name & persona
+    const created = await callPersona({
+      change: { type: 'create', name: '阿猫', description: '爱喝冰美式的夜行程序员。' },
+      revision: snap2.revision,
+    });
+    assert.ok(!created.isError);
+    const snap3 = created.structuredContent;
+    assert.equal(snap3.profiles.length, 2);
+    const activeProfile = snap3.profiles.find((p) => p.id === snap3.activeId);
+    assert.equal(activeProfile.name, '阿猫');
+
+    const compiled = daemon.tavern.prepareCompiledTurn({
+      userInput: '测试打招呼',
+      mode: 'rp',
+      trigger: 'send',
+      turnNonce: 'tn_persona_check',
+    });
+    assert.ok(compiled.promptText.includes('阿猫'));
+    assert.ok(compiled.promptText.includes('爱喝冰美式的夜行程序员'));
+
+    // 4. Switch back to original and delete second persona
+    const switched = await callPersona({
+      change: { type: 'activate', id: 'original' },
+      revision: snap3.revision,
+    });
+    assert.equal(switched.structuredContent.activeId, 'original');
+
+    const deleted = await callPersona({
+      change: { type: 'delete', id: activeProfile.id },
+      revision: switched.structuredContent.revision,
+    });
+    assert.equal(deleted.structuredContent.profiles.length, 1);
+    assert.equal(deleted.structuredContent.profiles[0].name, '林川');
+  } finally {
+    await daemon.stop();
+    cleanup(root);
+  }
+});

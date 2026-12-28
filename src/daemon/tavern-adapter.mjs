@@ -115,6 +115,7 @@ async function loadCoreModules() {
     worldInfoRevision: worldInfoMod.worldInfoRevision,
     evaluateMacros: macroMod.evaluateMacros,
     readUserPersonas: personasMod.readUserPersonas,
+    personaRevision: personasMod.personaRevision,
     changeUserPersona: personasMod.changeUserPersona,
     withHelperScriptIds: helperMod.withHelperScriptIds,
     toTavernRegex: compatMod.toTavernRegex,
@@ -1010,8 +1011,9 @@ export class TavernAdapter {
     const activeCard = this.getActiveCard(config);
     const activePreset = this.getActivePreset(config);
     const userName = config.userName || 'User';
+    const userPersona = typeof config.userPersona === 'string' ? config.userPersona.trim() : '';
     const charName = activeCard?.name || 'Character';
-    const macroCtx = { char: charName, user: userName, persona: '', scenario: activeCard?.scenario || '', vars: {} };
+    const macroCtx = { char: charName, user: userName, persona: userPersona, scenario: activeCard?.scenario || '', vars: {} };
 
     if (mode === 'ooc') {
       const oocPrompt = [
@@ -1063,6 +1065,10 @@ export class TavernAdapter {
           .filter(Boolean)
           .join('\n\n'),
       );
+    }
+
+    if (userPersona) {
+      sections.push(`## 玩家人设（${userName}）\n${this.core.evaluateMacros(userPersona, macroCtx)}`);
     }
 
     if (activePreset) {
@@ -2255,10 +2261,19 @@ export class TavernAdapter {
         }
 
         case 'story_app_user_personas': {
-          if (params.action && params.action !== 'list') {
-            return ok(this.core.changeUserPersona(this.storage, params));
+          let config = this.storage.getConfig();
+          if (params.change && typeof params.change === 'object') {
+            const patch = this.core.changeUserPersona(config, params.change, params.revision);
+            config = { ...config, ...patch };
+            this.storage.saveConfig(config);
+            this.companionWeb?.notifyStateChanged();
           }
-          return ok(this.core.readUserPersonas(this.storage));
+          const library = this.core.readUserPersonas(config);
+          return ok({
+            ...library,
+            revision: this.core.personaRevision(library),
+            ...(config.legacyUserName ? { legacyUserName: config.legacyUserName } : {}),
+          });
         }
 
         // --- Director Input Quarantine ---
