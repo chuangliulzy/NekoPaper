@@ -141,6 +141,8 @@ body.mc-overlay-active.mc-is-pill .app-shell {
  * ===================================================================== */
 .mc-topbar {
   pointer-events: auto;
+  position: relative;
+  z-index: 3;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -450,13 +452,14 @@ body.mc-overlay-active.mc-is-pill .app-shell {
 /* Secondary Desync Banner */
 .mc-desync-banner {
   pointer-events: auto;
+  position: relative;
+  z-index: 3;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 5px;
   padding: 5px 8px;
-  background: var(--mc-warn-soft);
-  backdrop-filter: blur(8px);
+  background: var(--mc-surface);
   border-bottom: 1px solid var(--mc-warn);
   font-size: 11px;
   color: var(--mc-text);
@@ -1018,10 +1021,8 @@ button[title*="跨轮复用"] {
 
 /* ===== MUJI Notebook White Refinement (matches user theme JSON) ===== */
 #mc-root[data-theme="muji-white"] .mc-topbar {
-  background: rgba(255, 255, 255, 0.85);
+  background: #faf8f4;
   border-bottom: 1px solid rgba(210, 205, 195, 0.8);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
   box-shadow: none;
 }
 
@@ -1086,10 +1087,8 @@ html[data-theme="muji-white"] body,
 }
 
 .app-shell[data-theme="muji-white"] #send_form.composer-dock {
-  background-color: rgba(255, 255, 255, 0.85);
+  background-color: #faf8f4;
   border-top: 1px solid rgba(210, 205, 195, 0.48);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
 }
 
 .app-shell[data-theme="muji-white"] #send_form textarea,

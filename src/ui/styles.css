@@ -1538,16 +1538,14 @@ html[data-theme="muji-white"] body {
 
 .app-shell[data-theme="muji-white"] .header,
 .app-shell[data-theme="muji-white"] .cm-header {
-  background-color: rgba(255, 255, 255, 0.85);
+  background-color: #faf8f4;
   border-color: rgba(210, 205, 195, 0.75);
-  backdrop-filter: blur(8px);
   box-shadow: none;
 }
 
 .app-shell[data-theme="muji-white"] .tabs {
-  background-color: rgba(255, 255, 255, 0.78);
+  background-color: #f8f5ef;
   border-color: rgba(210, 205, 195, 0.55);
-  backdrop-filter: blur(6px);
 }
 
 .app-shell[data-theme="muji-white"] .tab-btn:hover {
@@ -1814,9 +1812,8 @@ html[data-theme="muji-white"] body {
 
 /* Composer Dock & Controls */
 .app-shell[data-theme="muji-white"] .composer-dock {
-  background-color: rgba(255, 255, 255, 0.85);
+  background-color: #faf8f4;
   border-top: 1px solid rgba(210, 205, 195, 0.55);
-  backdrop-filter: blur(8px);
   padding: 6px 8px 4px;
   margin: 0 -8px -8px;
 }

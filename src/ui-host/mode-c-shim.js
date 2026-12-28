@@ -423,8 +423,12 @@
       : normalizeState(Object.assign({}, appState.data, patch || {}));
     appState.data = next;
 
-    if (next.folder && !appState.folderPathDraft && next.folder.path) {
-      appState.folderPathDraft = next.folder.path;
+    if (!appState.folderPathDraft) {
+      if (next.folder && next.folder.path) {
+        appState.folderPathDraft = next.folder.path;
+      } else if (next.defaultRelayFolderPath) {
+        appState.folderPathDraft = next.defaultRelayFolderPath;
+      }
     }
     if (next.folder && typeof next.folder.enabled === 'boolean' && appState.activeDrawer !== 'transport') {
       appState.folderEnabledDraft = next.folder.enabled;
@@ -1062,11 +1066,18 @@
     });
   }
 
-  function actionSaveFolder() {
+  function actionSaveFolder(explicitPath) {
     return withBusy('folder', function () {
+      var st = appState.data || {};
+      var rawPath =
+        typeof explicitPath === 'string'
+          ? explicitPath
+          : (appState.folderPathDraft || (st.folder && st.folder.path) || st.defaultRelayFolderPath || '');
+      var normalizedPath = String(rawPath || '').trim();
+      appState.folderPathDraft = normalizedPath;
       return api('/api/mode-c/folder/config', {
         method: 'POST',
-        body: { enabled: Boolean(appState.folderEnabledDraft), path: (appState.folderPathDraft || '').trim() },
+        body: { enabled: Boolean(appState.folderEnabledDraft), path: normalizedPath },
       })
         .then(function (res) {
           if (res.state) applyIncomingState(res.state, true);
@@ -1607,11 +1618,13 @@
   function renderTransportDrawer() {
     var st = appState.data;
     var defaultRelayPath = st.defaultRelayFolderPath || '';
+    var initialFolderPath = appState.folderPathDraft || (st.folder && st.folder.path) || defaultRelayPath;
     var folderPathInput = el('input', {
       className: 'mc-input mono',
       placeholder: defaultRelayPath || 'D:\\NekoPaper\\relay-folder',
-      value: appState.folderPathDraft || defaultRelayPath,
+      value: initialFolderPath,
       onInput: function (e) { appState.folderPathDraft = e.target.value; },
+      onChange: function (e) { appState.folderPathDraft = e.target.value; },
     });
     var folderToggle = el('input', {
       type: 'checkbox',
@@ -1649,7 +1662,13 @@
           ? el('div', { className: 'mc-note danger', style: 'margin-top:6px;', textContent: st.folder.cloudWarning || st.folder.cloudSyncWarning })
           : null,
         el('div', { className: 'mc-row', style: 'margin-top:6px;' }, [
-          el('button', { type: 'button', className: 'mc-btn primary mc-btn-sm', textContent: '保存目录配置', disabled: Boolean(appState.busy.folder), onClick: actionSaveFolder }),
+          el('button', {
+            type: 'button',
+            className: 'mc-btn primary mc-btn-sm',
+            textContent: '保存目录配置',
+            disabled: Boolean(appState.busy.folder),
+            onClick: function () { void actionSaveFolder(folderPathInput.value); },
+          }),
         ]),
       ]),
     ]);

@@ -193,17 +193,21 @@ function openAppWindow(url) {
     if (chosen.name === 'Google Chrome') {
       ensureChromeWarmTheme(profileDir);
     }
-    const child = spawn(
-      chosen.bin,
-      [
-        `--app=${url}`,
-        `--user-data-dir=${profileDir}`,
-        '--window-size=430,860',
-        '--no-first-run',
-        '--no-default-browser-check',
-      ],
-      { detached: true, stdio: 'ignore' },
-    );
+    const browserArgs = [
+      `--app=${url}`,
+      `--user-data-dir=${profileDir}`,
+      '--window-size=430,860',
+      '--no-first-run',
+      '--no-default-browser-check',
+      '--disable-extensions',
+      '--disable-component-extensions-with-background-pages',
+      '--disable-default-apps',
+      '--disable-sync',
+    ];
+    if (chosen.name === 'Microsoft Edge') {
+      browserArgs.push('--disable-features=msImplicitSignIn,msEdgeAccountConsistency,msEdgeSidebarV2');
+    }
+    const child = spawn(chosen.bin, browserArgs, { detached: true, stdio: 'ignore' });
     child.unref();
     return `${chosen.name} 应用窗口（独立配置目录）`;
   }
