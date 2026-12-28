@@ -920,3 +920,178 @@ test('story_app_user_personas supports reading, editing name/description, creati
     cleanup(root);
   }
 });
+
+test('helper scripts filter disabled entries, preserve synthetic IDs, cache via skipScriptHashes, and support index/id toggles & deletion', async () => {
+  const root = makeTempDir();
+  const dataDir = path.join(root, 'data');
+  const daemon = await createModeCDaemon({
+    dataDir,
+    port: 0,
+    token: 'helper-test-token',
+    winBridgeExePath: path.join(root, 'missing-bridge.exe'),
+  });
+  const started = await daemon.start();
+  const base = started.url;
+  const authHeaders = {
+    Authorization: 'Bearer helper-test-token',
+    'Content-Type': 'application/json',
+  };
+
+  async function rpc(action, params = {}) {
+    const res = await fetch(`${base}/api/rpc`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ action, params }),
+    });
+    assert.equal(res.status, 200);
+    return res.json();
+  }
+
+  try {
+    // Seed global, preset, and card helper scripts (including disabled scripts and missing/duplicate IDs)
+    daemon.tavern.storage.saveGlobalHelperScripts([
+      { name: 'DisabledNoIdOverlay', content: 'window.__BAD_OVERLAY__ = 1;', enabled: false },
+      { id: 'dup-id', name: 'GlobalEnabled', content: 'window.__GLOBAL_OK__ = 1;', enabled: true },
+    ]);
+    daemon.tavern.storage.savePreset({
+      id: 'preset-helper-test',
+      name: 'PresetHelperTest',
+      prompts: [],
+      regexScripts: [],
+      samplingMeta: {},
+      tavernHelperScripts: [
+        { id: 'preset-disabled', name: 'PresetDisabled', content: 'window.__PRESET_OFF__ = 1;', enabled: false },
+        { id: 'dup-id', name: 'PresetEnabledDup', content: 'window.__PRESET_OK__ = 1;', enabled: true },
+      ],
+      importedAt: new Date().toISOString(),
+    });
+    daemon.tavern.storage.saveCard({
+      id: 'card-helper-test',
+      name: 'CardHelperTest',
+      description: '',
+      personality: '',
+      scenario: '',
+      firstMessage: 'hi',
+      alternateGreetings: [],
+      tags: [],
+      regexScripts: [],
+      tavernHelperScripts: [
+        { name: 'CardDisabledNoId', content: 'window.__CARD_OFF__ = 1;', enabled: false },
+        { id: 'card-enabled', name: 'CardEnabled', content: 'window.__CARD_OK__ = 1;', enabled: true },
+      ],
+      importedAt: new Date().toISOString(),
+    });
+    const cfg = daemon.tavern.storage.getConfig();
+    cfg.activeCardId = 'card-helper-test';
+    cfg.activePresetId = 'preset-helper-test';
+    daemon.tavern.storage.saveConfig(cfg);
+
+    // 1. Bootstrap summaries must include index, charLength, and contentHash
+    const boot1 = (await rpc('story_app_bootstrap')).structuredContent;
+    assert.equal(boot1.globalHelperScripts.length, 2);
+    assert.equal(boot1.globalHelperScripts[0].index, 0);
+    assert.equal(boot1.globalHelperScripts[0].id, 'script-0');
+    assert.equal(boot1.globalHelperScripts[0].enabled, false);
+    assert.equal(boot1.globalHelperScripts[0].charLength, 'window.__BAD_OVERLAY__ = 1;'.length);
+    assert.ok(typeof boot1.globalHelperScripts[0].contentHash === 'string' && boot1.globalHelperScripts[0].contentHash.length === 64);
+
+    const activePresetBoot = boot1.presets.find((p) => p.id === 'preset-helper-test');
+    assert.equal(activePresetBoot.helperScripts[1].index, 1);
+    assert.equal(activePresetBoot.helperScripts[1].id, 'dup-id#2');
+    const activeCardBoot = boot1.cards.find((c) => c.id === 'card-helper-test');
+    assert.equal(activeCardBoot.helperScripts[0].index, 0);
+    assert.equal(activeCardBoot.helperScripts[0].id, 'script-4');
+    assert.equal(activeCardBoot.helperScripts[1].index, 1);
+
+    // 2. story_app_get_card_frontend MUST exclude all disabled scripts while preserving exact bootstrap IDs
+    const fe1 = (await rpc('story_app_get_card_frontend', { cardId: 'card-helper-test' })).structuredContent;
+    assert.equal(fe1.found, true);
+    assert.deepEqual(
+      fe1.helperScripts.map((s) => ({ id: s.id, name: s.name, source: s.source, enabled: s.enabled })),
+      [
+        { id: 'dup-id', name: 'GlobalEnabled', source: 'global', enabled: true },
+        { id: 'dup-id#2', name: 'PresetEnabledDup', source: 'preset', enabled: true },
+        { id: 'card-enabled', name: 'CardEnabled', source: 'card', enabled: true },
+      ],
+    );
+    assert.ok(fe1.helperScripts.every((s) => typeof s.contentHash === 'string' && s.contentHash.length === 64));
+
+    // 3. skipScriptHashes omits matching content while returning changed scripts in full
+    const hashMap = Object.fromEntries(fe1.helperScripts.map((s) => [s.id, s.contentHash]));
+    hashMap['card-enabled'] = 'stale-hash';
+    const feCached = (
+      await rpc('story_app_get_card_frontend', { cardId: 'card-helper-test', skipScriptHashes: hashMap })
+    ).structuredContent;
+    const cachedGlobal = feCached.helperScripts.find((s) => s.id === 'dup-id');
+    const refreshedCard = feCached.helperScripts.find((s) => s.id === 'card-enabled');
+    assert.equal(cachedGlobal.omittedContent, true);
+    assert.equal(cachedGlobal.content, '');
+    assert.equal(refreshedCard.omittedContent, undefined);
+    assert.equal(refreshedCard.content, 'window.__CARD_OK__ = 1;');
+
+    // 4. Card & preset helper toggles work with UI { index, enabled } payloads
+    const toggleCardRes = await rpc('story_app_toggle_card_helper', {
+      cardId: 'card-helper-test',
+      index: 1,
+      enabled: false,
+    });
+    assert.ok(!toggleCardRes.isError);
+    assert.equal(
+      toggleCardRes.structuredContent.cards.find((c) => c.id === 'card-helper-test').helperScripts[1].enabled,
+      false,
+    );
+
+    const togglePresetRes = await rpc('story_app_toggle_preset_helper', {
+      presetId: 'preset-helper-test',
+      index: 1,
+      enabled: false,
+    });
+    assert.ok(!togglePresetRes.isError);
+    assert.equal(
+      togglePresetRes.structuredContent.presets.find((p) => p.id === 'preset-helper-test').helperScripts[1].enabled,
+      false,
+    );
+
+    const feAfterDisables = (await rpc('story_app_get_card_frontend', { cardId: 'card-helper-test' })).structuredContent;
+    assert.deepEqual(feAfterDisables.helperScripts.map((s) => s.name), ['GlobalEnabled']);
+
+    // 5. Global helper toggle & delete work on scripts with synthetic IDs (no stored id)
+    const toggleGlobalRes = await rpc('story_app_toggle_global_helper', {
+      id: 'script-0',
+      index: 0,
+      enabled: true,
+    });
+    assert.ok(!toggleGlobalRes.isError);
+    assert.equal(toggleGlobalRes.structuredContent.globalHelperScripts[0].enabled, true);
+
+    const deleteGlobalRes = await rpc('story_app_delete_global_helper', {
+      id: 'script-0',
+      index: 0,
+    });
+    assert.ok(!deleteGlobalRes.isError);
+    assert.equal(deleteGlobalRes.structuredContent.globalHelperScripts.length, 1);
+    assert.equal(deleteGlobalRes.structuredContent.globalHelperScripts[0].id, 'dup-id');
+
+    // 6. Re-importing same-ID global script deduplicates in place & respects enabled: false
+    const imp1 = await rpc('story_app_import_helper_script', {
+      filename: 'status-bar.json',
+      mode: 'append',
+      jsonText: JSON.stringify([{ id: 'dup-id', name: 'GlobalUpdated', content: 'window.__UPDATED__ = 1;', enabled: false }]),
+    });
+    assert.ok(!imp1.isError);
+    assert.equal(imp1.structuredContent.globalHelperScripts.length, 1);
+    assert.equal(imp1.structuredContent.globalHelperScripts[0].name, 'GlobalUpdated');
+    assert.equal(imp1.structuredContent.globalHelperScripts[0].enabled, false);
+
+    // 7. Without an active card, story_app_get_card_frontend still returns enabled preset/global helpers
+    await rpc('story_app_toggle_preset_helper', { presetId: 'preset-helper-test', index: 1, enabled: true });
+    await rpc('story_app_update_config', { activeCardId: null });
+    const feNoCard = (await rpc('story_app_get_card_frontend', {})).structuredContent;
+    assert.equal(feNoCard.cardId, '');
+    assert.equal(feNoCard.presetId, 'preset-helper-test');
+    assert.deepEqual(feNoCard.helperScripts.map((s) => s.name), ['PresetEnabledDup']);
+  } finally {
+    await daemon.stop();
+    cleanup(root);
+  }
+});

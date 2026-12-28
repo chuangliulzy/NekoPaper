@@ -166,12 +166,21 @@ function summarizeRegexScript(r) {
   };
 }
 
-function summarizeHelperScript(s) {
+function helperContentHash(content) {
+  return crypto.createHash('sha256').update(String(content ?? '')).digest('hex');
+}
+
+function summarizeHelperScript(s, index) {
+  const content = String(s?.content ?? '');
   return {
+    index,
     id: s.id,
     name: s.name,
     enabled: Boolean(s.enabled),
+    button: s.button,
     info: s.info,
+    charLength: content.length,
+    contentHash: helperContentHash(content),
   };
 }
 
@@ -609,6 +618,35 @@ export class TavernAdapter {
       this.storage.listCards().find((c) => c.name === key || c.avatar === key || `${c.name}.png` === key) ??
       null
     );
+  }
+
+  _resolveHelperScriptIndex(scripts, { id, scriptId, index }, withIds) {
+    const list = Array.isArray(scripts) ? scripts : [];
+    const targetId =
+      typeof scriptId === 'string' && scriptId.trim()
+        ? scriptId
+        : typeof id === 'string' && id.trim()
+          ? id
+          : undefined;
+    const hasIndex = typeof index === 'number' && Number.isInteger(index) && index >= 0 && index < list.length;
+
+    if (targetId !== undefined) {
+      if (hasIndex && (list[index]?.id === targetId || withIds?.[index]?.id === targetId)) {
+        return index;
+      }
+      const directIdx = list.findIndex((s) => s && s.id === targetId);
+      if (directIdx >= 0) return directIdx;
+      if (Array.isArray(withIds)) {
+        if (hasIndex && !list[index]?.id && /^script-\d+(?:#\d+)?$/.test(targetId)) {
+          return index;
+        }
+        const synthIdx = withIds.findIndex((s) => s && s.id === targetId);
+        if (synthIdx >= 0) return synthIdx;
+      }
+      return -1;
+    }
+
+    return hasIndex ? index : -1;
   }
 
   _extractScopedVariables(session, storyKey, cardId, presetId, cardVars) {
@@ -1396,8 +1434,20 @@ export class TavernAdapter {
 
         // --- Cards ---
         case 'story_app_get_card_frontend': {
-          const card = this._resolveCard(params.cardId || params.id);
-          if (!card) {
+          const cfg = this.storage.getConfig();
+          const explicitCardParam = params.cardId ?? params.id;
+          const hasExplicitCard =
+            explicitCardParam !== undefined &&
+            explicitCardParam !== null &&
+            String(explicitCardParam).trim() !== '';
+          const card = hasExplicitCard
+            ? this._resolveCard(explicitCardParam)
+            : (cfg.activeCardId ? this.storage.getCard(cfg.activeCardId) ?? null : null);
+          const activePreset = this.getActivePreset(cfg);
+          const globalHelpers = this.storage.getGlobalHelperScripts();
+          const presetHelpers = activePreset?.tavernHelperScripts ?? [];
+
+          if (!card && (hasExplicitCard || Boolean(cfg.activeCardId) || (!activePreset && globalHelpers.length === 0))) {
             return ok({
               found: false,
               cardId: '',
@@ -1414,14 +1464,11 @@ export class TavernAdapter {
               charWorldbookName: null,
             });
           }
-          const cfg = this.storage.getConfig();
-          const activePreset = this.getActivePreset(cfg);
-          const globalHelpers = this.storage.getGlobalHelperScripts();
-          const presetHelpers = activePreset?.tavernHelperScripts ?? [];
+
           const regexScripts = this.core.resolveRegexScripts(
             this.storage.getGlobalRegexScripts(),
             activePreset,
-            card,
+            card ?? undefined,
           );
           const htmlTemplates = regexScripts
             .filter((r) => !r.disabled && !this.core.isRegexSection(r) && isHtmlBeautifyRegex(r.replaceString))
@@ -1430,38 +1477,63 @@ export class TavernAdapter {
               findRegex: r.findRegex || '',
               html: r.replaceString || '',
             }));
+          const skipSet = new Set(Array.isArray(params.skipScriptIds) ? params.skipScriptIds : []);
+          const skipHashes =
+            params.skipScriptHashes &&
+            typeof params.skipScriptHashes === 'object' &&
+            !Array.isArray(params.skipScriptHashes)
+              ? params.skipScriptHashes
+              : null;
+          // Assign deterministic IDs across the full list BEFORE filtering enabled scripts so
+          // synthetic/deduplicated IDs remain identical to buildBootstrapPayload().
+          const helperScripts = this.core
+            .withHelperScriptIds([
+              ...globalHelpers.map((s) => ({ ...s, source: 'global' })),
+              ...presetHelpers.map((s) => ({ ...s, source: 'preset' })),
+              ...(card?.tavernHelperScripts || []).map((s) => ({ ...s, source: 'card' })),
+            ])
+            .filter((script) => Boolean(script && script.enabled))
+            .map((script) => {
+              const content = String(script.content ?? '');
+              const contentHash = helperContentHash(content);
+              const shouldOmit = skipHashes
+                ? skipHashes[script.id] === contentHash
+                : skipSet.has(script.id);
+              return shouldOmit
+                ? { ...script, content: '', omittedContent: true, contentHash }
+                : { ...script, content, contentHash };
+            });
+
           return ok({
-            found: true,
-            cardId: card.id,
-            presetId: cfg.activePresetId || null,
-            cardName: card.name,
-            name: card.name,
+            found: Boolean(card),
+            cardId: card?.id || '',
+            presetId: activePreset?.id || null,
+            cardName: card?.name || '',
+            name: card?.name || '',
             htmlTemplates,
-            customExtensions: card.customExtensions || {},
-            regexScripts: card.regexScripts || [],
-            helperScripts: this.core.withHelperScriptIds([
-              ...globalHelpers,
-              ...presetHelpers,
-              ...(card.tavernHelperScripts || []),
-            ]),
+            customExtensions: card?.customExtensions || {},
+            regexScripts: card?.regexScripts || [],
+            helperScripts,
             worldbooks: [],
             worldbookNames: [],
             globalWorldbookNames: [],
             chatWorldbookName: null,
             charWorldbookName:
-              (typeof card.customExtensions?.world === 'string' && card.customExtensions.world) ||
-              card.embeddedLorebook?.name ||
+              (typeof card?.customExtensions?.world === 'string' && card.customExtensions.world) ||
+              card?.embeddedLorebook?.name ||
               null,
-            charData: {
-              name: card.name,
-              description: card.description,
-              personality: card.personality,
-              scenario: card.scenario,
-              first_mes: card.firstMessage,
-              tags: card.tags || [],
-            },
-            resourceOrigins: card.resourceOrigins || [],
-            tavernHelperVariables: card.tavernHelperVariables || {},
+            charData: card
+              ? {
+                  name: card.name,
+                  description: card.description,
+                  personality: card.personality,
+                  scenario: card.scenario,
+                  first_mes: card.firstMessage,
+                  tags: card.tags || [],
+                }
+              : undefined,
+            resourceOrigins: card?.resourceOrigins || [],
+            tavernHelperVariables: card?.tavernHelperVariables || {},
           });
         }
 
@@ -1659,12 +1731,38 @@ export class TavernAdapter {
         }
 
         case 'story_app_toggle_preset_helper': {
-          const preset = this._resolvePreset(params.presetId || params.id || 'in_use');
+          const presetTarget =
+            params.presetId || (params.scriptId !== undefined ? params.id : undefined) || 'in_use';
+          const preset = this._resolvePreset(presetTarget);
           if (!preset) return fail('预设不存在');
-          const s = (preset.tavernHelperScripts || []).find((h) => h.id === params.scriptId || h.id === params.id);
-          if (!s) return fail('脚本不存在');
-          s.enabled = params.enabled !== undefined ? Boolean(params.enabled) : !s.enabled;
-          this.storage.savePreset(preset);
+          const cfg = this.storage.getConfig();
+          const list = preset.tavernHelperScripts || [];
+          const globalHelpers = this.storage.getGlobalHelperScripts();
+          const activeCard = cfg.activeCardId ? this.storage.getCard(cfg.activeCardId) : null;
+          const withIds =
+            preset.id === cfg.activePresetId
+              ? this.core
+                  .withHelperScriptIds([
+                    ...globalHelpers,
+                    ...list,
+                    ...(activeCard?.tavernHelperScripts ?? []),
+                  ])
+                  .slice(globalHelpers.length, globalHelpers.length + list.length)
+              : this.core.withHelperScriptIds(list);
+          const idx = this._resolveHelperScriptIndex(
+            list,
+            {
+              scriptId: params.scriptId,
+              id: params.presetId ? params.id : undefined,
+              index: params.index,
+            },
+            withIds,
+          );
+          if (idx < 0) return fail('脚本不存在');
+          const nextHelpers = list.map((h, i) =>
+            i === idx ? { ...h, enabled: params.enabled !== undefined ? Boolean(params.enabled) : !h.enabled } : h,
+          );
+          this.storage.savePreset({ ...preset, tavernHelperScripts: nextHelpers });
           return ok(this.buildBootstrapPayload());
         }
 
@@ -1994,7 +2092,12 @@ export class TavernAdapter {
         case 'story_app_import_helper_script': {
           const text = this._resolvePayloadText(params, 'json');
           if (!text) return fail('缺少脚本 JSON');
-          const scripts = this.core.parseHelperScriptImportJson(JSON.parse(text));
+          const raw = JSON.parse(String(text).replace(/^\uFEFF/, ''));
+          const fallbackName =
+            typeof params.filename === 'string' && params.filename.trim()
+              ? params.filename.trim().replace(/\.json$/i, '')
+              : 'Unnamed Script';
+          const scripts = this.core.parseHelperScriptImportJson(raw, fallbackName, { preserveMissingId: true });
           const list = Array.isArray(scripts) ? scripts : [scripts];
           const scope = params.scope || 'global';
           if (scope === 'card') {
@@ -2008,8 +2111,35 @@ export class TavernAdapter {
             preset.tavernHelperScripts = [...(preset.tavernHelperScripts || []), ...list];
             this.storage.savePreset(preset);
           } else {
-            const cur = this.storage.getGlobalHelperScripts();
-            this.storage.saveGlobalHelperScripts([...cur, ...list]);
+            const existing = params.mode === 'replace' ? [] : this.storage.getGlobalHelperScripts();
+            const merged = [...existing];
+            const preExistingCount = existing.length;
+            const replacedIndices = new Set();
+            const batchTs = Date.now();
+            let batchSeq = 0;
+            for (const script of list) {
+              const seq = batchSeq++;
+              const hasExplicitId = Boolean(script.id);
+              let idx = hasExplicitId ? merged.findIndex((cur) => cur.id && cur.id === script.id) : -1;
+              if (!hasExplicitId && script.name) {
+                idx = merged.findIndex(
+                  (cur, i) => i < preExistingCount && !replacedIndices.has(i) && cur.name === script.name,
+                );
+              }
+              const resolvedScript = hasExplicitId
+                ? script
+                : {
+                    ...script,
+                    id: (idx >= 0 && merged[idx].id) ? merged[idx].id : `global-script-${batchTs}-${seq}`,
+                  };
+              if (idx >= 0) {
+                merged[idx] = resolvedScript;
+                replacedIndices.add(idx);
+              } else {
+                merged.push(resolvedScript);
+              }
+            }
+            this.storage.saveGlobalHelperScripts(merged);
           }
           return ok(this.buildBootstrapPayload(), `已导入 ${list.length} 个脚本`);
         }
@@ -2017,27 +2147,72 @@ export class TavernAdapter {
         case 'story_app_toggle_card_helper': {
           const card = this._resolveCard(params.cardId || 'current');
           if (!card) return fail('角色卡不存在');
-          const h = (card.tavernHelperScripts || []).find((s) => s.id === params.scriptId || s.id === params.id);
-          if (!h) return fail('脚本不存在');
-          h.enabled = params.enabled !== undefined ? Boolean(params.enabled) : !h.enabled;
-          this.storage.saveCard(card);
+          const cfg = this.storage.getConfig();
+          const list = card.tavernHelperScripts || [];
+          const globalHelpers = this.storage.getGlobalHelperScripts();
+          const activePreset = this.getActivePreset(cfg);
+          const presetHelpers = activePreset?.tavernHelperScripts ?? [];
+          const withIds = this.core
+            .withHelperScriptIds([...globalHelpers, ...presetHelpers, ...list])
+            .slice(globalHelpers.length + presetHelpers.length);
+          const idx = this._resolveHelperScriptIndex(
+            list,
+            { scriptId: params.scriptId, id: params.id, index: params.index },
+            withIds,
+          );
+          if (idx < 0) return fail('脚本不存在');
+          const nextHelpers = list.map((s, i) =>
+            i === idx ? { ...s, enabled: params.enabled !== undefined ? Boolean(params.enabled) : !s.enabled } : s,
+          );
+          this.storage.saveCard({ ...card, tavernHelperScripts: nextHelpers });
           return ok(this.buildBootstrapPayload());
         }
 
         case 'story_app_toggle_global_helper': {
-          const list = [...this.storage.getGlobalHelperScripts()];
-          const h = list.find((s) => s.id === params.scriptId || s.id === params.id);
-          if (!h) return fail('全局脚本不存在');
-          h.enabled = params.enabled !== undefined ? Boolean(params.enabled) : !h.enabled;
-          this.storage.saveGlobalHelperScripts(list);
+          const cfg = this.storage.getConfig();
+          const list = this.storage.getGlobalHelperScripts();
+          const activePreset = this.getActivePreset(cfg);
+          const activeCard = cfg.activeCardId ? this.storage.getCard(cfg.activeCardId) : null;
+          const withIds = this.core
+            .withHelperScriptIds([
+              ...list,
+              ...(activePreset?.tavernHelperScripts ?? []),
+              ...(activeCard?.tavernHelperScripts ?? []),
+            ])
+            .slice(0, list.length);
+          const idx = this._resolveHelperScriptIndex(
+            list,
+            { scriptId: params.scriptId, id: params.id, index: params.index },
+            withIds,
+          );
+          if (idx < 0) return fail('全局脚本不存在');
+          const next = list.map((s, i) =>
+            i === idx ? { ...s, enabled: params.enabled !== undefined ? Boolean(params.enabled) : !s.enabled } : s,
+          );
+          this.storage.saveGlobalHelperScripts(next);
           return ok(this.buildBootstrapPayload());
         }
 
         case 'story_app_delete_global_helper': {
-          const list = this.storage.getGlobalHelperScripts().filter(
-            (s) => s.id !== params.scriptId && s.id !== params.id,
+          const cfg = this.storage.getConfig();
+          const list = this.storage.getGlobalHelperScripts();
+          const activePreset = this.getActivePreset(cfg);
+          const activeCard = cfg.activeCardId ? this.storage.getCard(cfg.activeCardId) : null;
+          const withIds = this.core
+            .withHelperScriptIds([
+              ...list,
+              ...(activePreset?.tavernHelperScripts ?? []),
+              ...(activeCard?.tavernHelperScripts ?? []),
+            ])
+            .slice(0, list.length);
+          const idx = this._resolveHelperScriptIndex(
+            list,
+            { scriptId: params.scriptId, id: params.id, index: params.index },
+            withIds,
           );
-          this.storage.saveGlobalHelperScripts(list);
+          if (idx < 0) return fail('全局脚本不存在');
+          const next = list.filter((_, i) => i !== idx);
+          this.storage.saveGlobalHelperScripts(next);
           return ok(this.buildBootstrapPayload());
         }
 

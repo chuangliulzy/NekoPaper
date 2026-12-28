@@ -1699,7 +1699,7 @@ export function AppView() {
       }
       submissionIdRef.current = submissionId;
       let injectedPrompts: ScriptInjectedPrompt[] = [];
-      if (frontend && frontend.helperScripts.length > 0 && runtimeReady && runtimeRef.current) {
+      if (frontend && frontend.helperScripts.some((s) => Boolean(s?.enabled)) && runtimeReady && runtimeRef.current) {
         try {
           injectedPrompts = await runtimeRef.current.prepareGeneration(text, 'normal');
         } catch {
@@ -2365,7 +2365,7 @@ export function AppView() {
   }, [newestTurnId, data?.statData, recentSnapshots]);
   const [hydratedSnapshots, setHydratedSnapshots] = useState<typeof savedSnapshots | null>(null);
   const historicalIds = JSON.stringify((data?.storyTurns ?? []).slice(0, -1).map(turn => turn.turnId));
-  const needsScriptHistory = Boolean(frontend?.helperScripts.length);
+  const needsScriptHistory = Boolean(frontend?.helperScripts.some((s) => Boolean(s?.enabled)));
   useEffect(() => {
     if (!needsScriptHistory || !appRef.current) return;
     const app = appRef.current;
@@ -3743,7 +3743,7 @@ export function AppView() {
   );
 
   const runtimeFrontend = needsScriptHistory && historicalIds !== '[]' && hydratedSnapshots !== savedSnapshots ? null : frontend;
-  const panelScope = hostMountEnabled && activeCard && runtimeFrontend?.helperScripts.length
+  const panelScope = hostMountEnabled && activeCard && runtimeFrontend?.helperScripts.some((s) => Boolean(s?.enabled))
     ? JSON.stringify([enabledHelperSig, slotKey, runtimeRevision, data.config.userName])
     : undefined;
   const enableRegexBeautify = data.config.enableRegexBeautify !== false;

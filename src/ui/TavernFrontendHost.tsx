@@ -249,6 +249,11 @@ export function TavernFrontendHost({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [previewOpen, previewRevision, templateHtml, frontend.cardId, frontend.cardName, frontend.presetId, widgetId, userName, chatSlot, activeGreetingIndex, previewFloor, sampleFloor]);
 
+  const enabledHelperScripts = useMemo(
+    () => frontend.helperScripts.filter((s) => Boolean(s?.enabled)),
+    [frontend.helperScripts],
+  );
+
   return (
     <div className="card-box">
       <div className="row">
@@ -301,11 +306,11 @@ export function TavernFrontendHost({
         </>
       )}
 
-      {frontend.helperScripts.length > 0 && (
+      {enabledHelperScripts.length > 0 && (
         <div className="row">
           <details className="muted">
-            <summary>{helperRuntimeReady ? '后台常驻沙箱运行中' : '后台常驻沙箱初始化中'}（{frontend.helperScripts.length} 个脚本）</summary>
-            {frontend.helperScripts.map((s) => s.name).join('、')}
+            <summary>{helperRuntimeReady ? '后台常驻沙箱运行中' : '后台常驻沙箱初始化中'}（{enabledHelperScripts.length} 个脚本）</summary>
+            {enabledHelperScripts.map((s) => s.name).join('、')}
           </details>
           {onRestartHelperRuntime && (
             <button

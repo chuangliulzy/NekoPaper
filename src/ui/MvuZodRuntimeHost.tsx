@@ -120,11 +120,14 @@ export function MvuZodRuntimeHost({
 
   latestStatDataRef.current = statData ?? {};
 
-  const enabledScripts = frontend?.helperScripts ?? [];
+  const enabledScripts = useMemo(
+    () => (frontend?.helperScripts ?? []).filter((s) => Boolean(s?.enabled)),
+    [frontend?.helperScripts],
+  );
   const scriptsSignature = useMemo(
     () =>
       frontend
-        ? JSON.stringify([frontend.cardId, frontend.presetId, runtimeRevision, panelScope, enabledScripts.map(s => [s.id, s.name, s.content.length, s.button])])
+        ? JSON.stringify([frontend.cardId, frontend.presetId, runtimeRevision, panelScope, enabledScripts.map(s => [s.id, s.name, s.content.length, s.contentHash ?? '', s.button])])
         : '',
     [frontend, enabledScripts, runtimeRevision, panelScope],
   );
