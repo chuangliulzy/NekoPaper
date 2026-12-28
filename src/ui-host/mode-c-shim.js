@@ -1313,13 +1313,13 @@
     if ((appState.activeDrawer === 'more' || appState.activeDrawer === 'guide') && !appState.agyImportInfo) {
       void refreshAgyImportInfo();
     }
-    render();
+    render(true);
   }
 
   function closeDrawer() {
     if (!appState.activeDrawer) return;
     appState.activeDrawer = null;
-    render();
+    render(true);
   }
 
   function renderAuthBar() {
@@ -1997,8 +1997,40 @@
     ]);
   }
 
-  function render() {
+  var isPointerDownInRoot = false;
+  var pendingDeferredRender = false;
+  var pointerGuardTimer = null;
+
+  function flushDeferredRender() {
+    if (!pendingDeferredRender || isPointerDownInRoot) return;
+    pendingDeferredRender = false;
+    render();
+  }
+
+  function render(forceImmediate) {
     if (!rootEl) return;
+    // Never wipe #mc-root DOM mid-click (between pointerdown and pointerup/click)
+    // when background SSE or dock_state arrives, otherwise Edge/Chrome drops the click!
+    if (!forceImmediate && isPointerDownInRoot) {
+      pendingDeferredRender = true;
+      return;
+    }
+    var activeEl = document.activeElement;
+    var isTextInput =
+      activeEl &&
+      rootEl.contains(activeEl) &&
+      (activeEl.tagName === 'TEXTAREA' ||
+        (activeEl.tagName === 'INPUT' &&
+          activeEl.type !== 'checkbox' &&
+          activeEl.type !== 'radio' &&
+          activeEl.type !== 'button' &&
+          activeEl.type !== 'submit' &&
+          activeEl.type !== 'range'));
+    if (!forceImmediate && isTextInput) {
+      pendingDeferredRender = true;
+      return;
+    }
+    pendingDeferredRender = false;
     rootEl.innerHTML = '';
     var authBar = renderAuthBar();
     if (authBar) rootEl.appendChild(authBar);
@@ -2024,8 +2056,30 @@
   function mount() {
     if (rootEl) return;
     rootEl = el('div', { id: 'mc-root' });
+    rootEl.addEventListener('pointerdown', function () {
+      isPointerDownInRoot = true;
+      if (pointerGuardTimer) clearTimeout(pointerGuardTimer);
+      pointerGuardTimer = setTimeout(function () {
+        isPointerDownInRoot = false;
+        flushDeferredRender();
+      }, 1500);
+    }, true);
+    var releasePointerGuard = function () {
+      if (!isPointerDownInRoot) return;
+      isPointerDownInRoot = false;
+      if (pointerGuardTimer) {
+        clearTimeout(pointerGuardTimer);
+        pointerGuardTimer = null;
+      }
+      setTimeout(flushDeferredRender, 0);
+    };
+    window.addEventListener('pointerup', releasePointerGuard, true);
+    window.addEventListener('pointercancel', releasePointerGuard, true);
+    rootEl.addEventListener('focusout', function () {
+      setTimeout(flushDeferredRender, 50);
+    }, true);
     document.body.insertBefore(rootEl, document.body.firstChild);
-    render();
+    render(true);
     startDomObserver();
 
     window.addEventListener('keydown', function (e) {

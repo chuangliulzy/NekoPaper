@@ -25,6 +25,8 @@ const SERVER_ENTRY = path.join(ROOT_DIR, 'src', 'daemon', 'server.mjs');
 const args = new Set(process.argv.slice(2));
 const NO_BROWSER = args.has('--no-browser');
 const SKIP_BUILD = args.has('--skip-bridge-build');
+const PREFER_EDGE = args.has('--edge');
+const PREFER_CHROME = args.has('--chrome');
 const DEFAULT_PORT = Number(process.env.MODE_C_PORT || 19876);
 function resolveStableToken() {
   if (process.env.MODE_C_TOKEN && process.env.MODE_C_TOKEN.trim()) return process.env.MODE_C_TOKEN.trim();
@@ -132,16 +134,22 @@ function findBrowserCandidates() {
   const localAppData = process.env.LOCALAPPDATA || '';
   const pf = process.env.ProgramFiles || 'C:\\Program Files';
   const pf86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
-  return [
+  const chromeList = [
     { name: 'Google Chrome', bin: path.join(pf, 'Google', 'Chrome', 'Application', 'chrome.exe') },
     { name: 'Google Chrome', bin: path.join(pf86, 'Google', 'Chrome', 'Application', 'chrome.exe') },
     { name: 'Google Chrome', bin: path.join(localAppData, 'Google', 'Chrome', 'Application', 'chrome.exe') },
+  ];
+  const edgeList = [
     { name: 'Microsoft Edge', bin: path.join(pf86, 'Microsoft', 'Edge', 'Application', 'msedge.exe') },
     { name: 'Microsoft Edge', bin: path.join(pf, 'Microsoft', 'Edge', 'Application', 'msedge.exe') },
-  ].filter((c) => exists(c.bin));
+  ];
+  const ordered = PREFER_EDGE && !PREFER_CHROME
+    ? [...edgeList, ...chromeList]
+    : [...chromeList, ...edgeList];
+  return ordered.filter((c) => exists(c.bin));
 }
 
-function ensureChromeWarmTheme(profileDir) {
+function ensureChromiumWarmTheme(profileDir, isEdge = false) {
   try {
     const defaultDir = path.join(profileDir, 'Default');
     fs.mkdirSync(defaultDir, { recursive: true });
@@ -175,6 +183,21 @@ function ensureChromeWarmTheme(profileDir) {
     if (!prefs.extensions || typeof prefs.extensions !== 'object') prefs.extensions = {};
     if (!prefs.extensions.theme || typeof prefs.extensions.theme !== 'object') prefs.extensions.theme = {};
     prefs.extensions.theme.id = 'user_color_theme_id';
+
+    if (isEdge) {
+      // Keep Edge app window quiet: disable auto sign-in/sync, sidebar hover strips, and first-run prompts
+      if (!prefs.signin || typeof prefs.signin !== 'object') prefs.signin = {};
+      prefs.signin.allowed = false;
+      prefs.signin.allowed_on_next_startup = false;
+      if (!prefs.sync || typeof prefs.sync !== 'object') prefs.sync = {};
+      prefs.sync.requested = false;
+      if (!prefs.edge || typeof prefs.edge !== 'object') prefs.edge = {};
+      prefs.edge.sidebar_shown = false;
+      prefs.edge.hub_apps_sidebar_enabled = false;
+      prefs.edge.show_hub_apps_tower = false;
+      prefs.edge.first_run_complete = true;
+    }
+
     fs.writeFileSync(prefsPath, JSON.stringify(prefs), 'utf8');
   } catch {
     // non-fatal
@@ -186,13 +209,12 @@ function openAppWindow(url) {
   const candidates = findBrowserCandidates();
   if (candidates.length > 0) {
     const chosen = candidates[0];
-    const profileDir = chosen.name === 'Google Chrome'
-      ? path.join(DATA_DIR, 'browser-profile-chrome')
-      : PROFILE_DIR;
+    const isEdge = chosen.name === 'Microsoft Edge';
+    const profileDir = isEdge
+      ? path.join(DATA_DIR, 'browser-profile-edge')
+      : path.join(DATA_DIR, 'browser-profile-chrome');
     fs.mkdirSync(profileDir, { recursive: true });
-    if (chosen.name === 'Google Chrome') {
-      ensureChromeWarmTheme(profileDir);
-    }
+    ensureChromiumWarmTheme(profileDir, isEdge);
     const browserArgs = [
       `--app=${url}`,
       `--user-data-dir=${profileDir}`,
@@ -204,8 +226,10 @@ function openAppWindow(url) {
       '--disable-default-apps',
       '--disable-sync',
     ];
-    if (chosen.name === 'Microsoft Edge') {
-      browserArgs.push('--disable-features=msImplicitSignIn,msEdgeAccountConsistency,msEdgeSidebarV2');
+    if (isEdge) {
+      browserArgs.push(
+        '--disable-features=msImplicitSignIn,msEdgeAccountConsistency,msEdgeSidebarV2,msEdgeMiniMenu,msEdgeVisualSearch,msEdgeShoppingAssist',
+      );
     }
     const child = spawn(chosen.bin, browserArgs, { detached: true, stdio: 'ignore' });
     child.unref();
@@ -285,9 +309,9 @@ function postJson(port, token, reqPath, payload) {
   });
 }
 
-function applyDwmCaptionTint(hwnd, captionBgr = 0x00EBF2F5, textBgr = 0x00333333, borderBgr = 0x00DCD7CE) {
+function applyDwmCaptionTint(hwnd, { isEdge = false, captionBgr = 0x00EBF2F5, textBgr = 0x00333333, borderBgr = 0x00DCD7CE } = {}) {
   if (process.platform !== 'win32' || !hwnd) return Promise.resolve(false);
-  const psScript = [
+  const psLines = [
     'Add-Type -TypeDefinition @"',
     'using System;',
     'using System.Runtime.InteropServices;',
@@ -300,17 +324,25 @@ function applyDwmCaptionTint(hwnd, captionBgr = 0x00EBF2F5, textBgr = 0x00333333
     '"@',
     `$h = [IntPtr]::new([long]${Number(hwnd)})`,
     '$dark = [int]0',
-    '$noBackdrop = [int]1',
     `$c = [int]${captionBgr}`,
     `$t = [int]${textBgr}`,
     `$b = [int]${borderBgr}`,
     '[void][DwmTint]::DwmSetWindowAttribute($h, 20, [ref]$dark, 4)',
-    '[void][DwmTint]::DwmSetWindowAttribute($h, 38, [ref]$noBackdrop, 4)',
+  ];
+  // Avoid overriding DWMWA_SYSTEMBACKDROP_TYPE (38) on Edge app windows so Windows 11
+  // Edge non-client frame and wide-window hit-testing stay intact.
+  if (!isEdge) {
+    psLines.push('$noBackdrop = [int]1');
+    psLines.push('[void][DwmTint]::DwmSetWindowAttribute($h, 38, [ref]$noBackdrop, 4)');
+  }
+  psLines.push(
     '[void][DwmTint]::DwmSetWindowAttribute($h, 35, [ref]$c, 4)',
     '[void][DwmTint]::DwmSetWindowAttribute($h, 36, [ref]$t, 4)',
     '[void][DwmTint]::DwmSetWindowAttribute($h, 34, [ref]$b, 4)',
-    '[void][DwmTint]::SetWindowPos($h, [IntPtr]::Zero, 0, 0, 0, 0, 0x0027)',
-  ].join('\n');
+    // 0x0037 = SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED
+    '[void][DwmTint]::SetWindowPos($h, [IntPtr]::Zero, 0, 0, 0, 0, 0x0037)',
+  );
+  const psScript = psLines.join('\n');
   return new Promise((resolve) => {
     const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psScript], { stdio: 'ignore' });
     child.on('error', () => resolve(false));
@@ -333,7 +365,8 @@ async function autoDockToGemini(port, token) {
     const selfWin = wins.find((w) => /NekoPaper|TavernInAGY|Tavern Mode C|Tavern-Gemini/i.test(w.title || ''));
 
     if (!selfWin) continue;
-    await applyDwmCaptionTint(selfWin.hwnd);
+    const isEdgeWin = String(selfWin.processName || '').toLowerCase() === 'msedge';
+    await applyDwmCaptionTint(selfWin.hwnd, { isEdge: isEdgeWin });
 
     if (!gemWin) {
       console.log('[启动器] 未检测到 Gemini 客户端窗口，跳过自动磁吸（可稍后在「⋯ → 贴靠设置」手动开启）。');

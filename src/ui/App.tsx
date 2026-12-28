@@ -3836,6 +3836,7 @@ export function AppView() {
         }
       : {
           zoom: uiScale / 100,
+          '--ui-scale': String(uiScale / 100),
           height: `${(10000 / uiScale).toFixed(2)}vh`,
           '--prose-font-size': `${proseFontSize}px`,
           '--prose-line-height': String(proseLineHeight),

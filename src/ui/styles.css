@@ -316,7 +316,7 @@ body {
 
 .tabs {
   display: grid;
-  grid-template-columns: repeat(4, 1fr) 1.3fr 1fr 1.25fr;
+  grid-template-columns: repeat(4, minmax(0, 1fr)) minmax(0, 1.3fr) minmax(0, 1fr) minmax(0, 1.25fr);
   flex-shrink: 0;
   overflow-x: auto;
   gap: 4px;
@@ -327,7 +327,8 @@ body {
 }
 
 .tab-btn {
-  padding: 6px 2px;
+  padding: 6px 4px;
+  min-height: 28px;
   border-radius: 2px;
   border: 1px solid transparent;
   background: transparent;
@@ -338,11 +339,15 @@ body {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  user-select: none;
+  touch-action: manipulation;
+  position: relative;
   transition: all 0.15s ease;
 }
 
-@container (max-width: 495px) {
-  .tabs { grid-template-columns: repeat(4, minmax(32px, 1fr)) minmax(44px, 1.3fr) repeat(2, minmax(32px, 1fr)); gap: 1px; }
+@container (max-width: 620px) {
+  .tabs { grid-template-columns: repeat(4, minmax(32px, 1fr)) minmax(44px, 1.3fr) repeat(2, minmax(32px, 1fr)); gap: 2px; }
+  .tab-btn { padding: 6px 2px; }
   .tab-extra { display: none; }
 }
 
@@ -424,11 +429,17 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 8px;
 }
 
 .btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
   padding: 4px 9px;
+  min-height: 26px;
   border-radius: 2px;
   border: 1px solid var(--ink-border-strong);
   background: var(--ink-surface-2);
@@ -436,6 +447,11 @@ body {
   cursor: pointer;
   font-family: var(--font-serif);
   font-size: 12px;
+  white-space: nowrap;
+  flex-shrink: 0;
+  user-select: none;
+  touch-action: manipulation;
+  position: relative;
   transition: border-color 0.15s ease, color 0.15s ease;
 }
 
@@ -1812,6 +1828,8 @@ html[data-theme="muji-white"] body {
 
 /* Composer Dock & Controls */
 .app-shell[data-theme="muji-white"] .composer-dock {
+  position: relative;
+  z-index: 5;
   background-color: #faf8f4;
   border-top: 1px solid rgba(210, 205, 195, 0.55);
   padding: 6px 8px 4px;
