@@ -1136,3 +1136,99 @@ test('fresh daemon defaults uiTheme to muji-white and allows switching to warm-i
     cleanup(root);
   }
 });
+
+test('auto-readback respects post-reload copyCountBeforeSubmit, skips old short receipts once, and never starts on failed sendText', async () => {
+  const root = makeTempDir();
+  const dataDir = path.join(root, 'data');
+  const relayDir = path.join(root, 'relay');
+  fs.mkdirSync(path.join(relayDir, 'to_gemini'), { recursive: true });
+  fs.mkdirSync(path.join(relayDir, 'from_gemini'), { recursive: true });
+
+  const daemon = await createModeCDaemon({
+    dataDir,
+    port: 0,
+    token: 'readback-guard-token',
+    winBridgeExePath: path.join(root, 'missing-bridge.exe'),
+  });
+  await daemon.start();
+
+  try {
+    daemon.folder.configure({ enabled: true, path: relayDir });
+    daemon.stateMachine.updateFolderState({ enabled: true, path: relayDir, lastError: null, cloudWarning: null });
+    daemon.stateMachine.setTransport('desktop_folder');
+    daemon.stateMachine.updateDock({ targetHwnd: 123456 });
+
+    // Pretend native bridge is present and stub its IPC calls deterministically
+    daemon.bridge.isExePresent = () => true;
+
+    // 1. Failed sendText (e.g. idle page reload swallowed input) -> autoSent: false, autoSendError set, readReply NEVER called
+    let readReplyCalls = 0;
+    let probeCalls = 0;
+    daemon.bridge.probeUi = async () => {
+      probeCalls += 1;
+      return { ok: true, copyFound: true, stopFound: false, matchedCounts: { copy: 5 } };
+    };
+    daemon.bridge.sendText = async () => ({
+      ok: false,
+      pageReloaded: true,
+      error: 'Gemini 页面可能刚刷新导致输入未写入输入框，已中止自动发送以避免误操作，请确认页面就绪后重试。',
+    });
+    daemon.bridge.readReply = async () => {
+      readReplyCalls += 1;
+      return { ok: true, text: 'should never be read' };
+    };
+
+    const failedOut = await daemon.dispatchSend({
+      text: '测试失败不启动回读',
+      mode: 'rp',
+      trigger: 'send',
+      transport: 'desktop_folder',
+    });
+    assert.equal(failedOut.ok, true);
+    assert.equal(failedOut.autoSent, false);
+    assert.ok(String(failedOut.autoSendError).includes('已中止自动发送'));
+    const callsAfterFailedSend = probeCalls;
+    await new Promise((r) => setTimeout(r, 3400));
+    assert.equal(probeCalls, callsAfterFailedSend);
+    assert.equal(readReplyCalls, 0);
+
+    // 2. Idle reload bumped copyCount from 0 (preProbe) -> 5 (copyCountBeforeSubmit).
+    //    Subsequent probeUi reporting copyCount: 5 MUST NOT trigger readReply!
+    daemon.stateMachine.cancelActiveTurn('reset for case 2');
+    readReplyCalls = 0;
+    let currentProbeCopyCount = 0;
+    daemon.bridge.probeUi = async () => ({
+      ok: true,
+      copyFound: currentProbeCopyCount > 0,
+      stopFound: false,
+      matchedCounts: { copy: currentProbeCopyCount },
+    });
+    daemon.bridge.sendText = async () => {
+      currentProbeCopyCount = 5;
+      return { ok: true, pageReloaded: true, copyCountBeforeSubmit: 5, skillChipTriggered: true };
+    };
+    daemon.bridge.readReply = async () => {
+      readReplyCalls += 1;
+      return { ok: true, text: '已写入 out_old_turn.md' };
+    };
+
+    const reloadOut = await daemon.dispatchSend({
+      text: '测试刷新后抬高基线',
+      mode: 'rp',
+      trigger: 'send',
+      transport: 'desktop_folder',
+    });
+    assert.equal(reloadOut.autoSent, true);
+    await new Promise((r) => setTimeout(r, 5200));
+    assert.equal(readReplyCalls, 0);
+
+    // 3. When copyCount later rises to 6 and readReply returns a short folder receipt ("已写入 out_old_turn.md"),
+    //    baseline must advance so readReply is called AT MOST ONCE across repeated ticks!
+    currentProbeCopyCount = 6;
+    await new Promise((r) => setTimeout(r, 9500));
+    assert.equal(readReplyCalls, 1);
+  } finally {
+    await daemon.stop();
+    cleanup(root);
+  }
+});

@@ -1537,6 +1537,12 @@ namespace TavernGeminiDesktop
                 {
                     SetRawBytesFormat(kv.Key, kv.Value);
                 }
+                // Exclude restored clipboard snapshot from Windows Clipboard History / monitors
+                uint[] exclusions = GetExclusionFormatIds();
+                for (int i = 0; i < exclusions.Length; i++)
+                {
+                    SetDwordZeroFormat(exclusions[i]);
+                }
                 return true;
             }
             finally
@@ -2704,8 +2710,14 @@ namespace TavernGeminiDesktop
             return false;
         }
 
-        private static bool TryPasteChunk(string chunk, out bool restored, out int skippedFormats)
+        private static bool TryPasteChunk(IntPtr hwnd, string chunk, out bool restored, out int skippedFormats)
         {
+            if (hwnd != IntPtr.Zero && NativeMethods.GetForegroundWindow() != hwnd)
+            {
+                restored = false;
+                skippedFormats = 0;
+                return false;
+            }
             ClipboardHelper.ClipboardSnapshot snapshot = ClipboardHelper.CaptureSnapshot();
             skippedFormats = snapshot.SkippedFormatCount;
             bool ok = ClipboardHelper.SetUnicodeTextWithExclusion(chunk ?? string.Empty);
@@ -2717,6 +2729,11 @@ namespace TavernGeminiDesktop
             try
             {
                 Thread.Sleep(40);
+                // Re-verify foreground right before Ctrl+V so a late focus change/reload never pastes into another app
+                if (hwnd != IntPtr.Zero && NativeMethods.GetForegroundWindow() != hwnd)
+                {
+                    return false;
+                }
                 ClipboardHelper.SendCtrlV();
                 // Mandatory 150ms sleep after Ctrl+V before restoring previous clipboard
                 Thread.Sleep(150);
@@ -2743,7 +2760,181 @@ namespace TavernGeminiDesktop
             catch
             {
             }
+            try
+            {
+                object tpObj;
+                if (input.Element.TryGetCurrentPattern(TextPattern.Pattern, out tpObj))
+                {
+                    TextPattern tp = tpObj as TextPattern;
+                    if (tp != null && tp.DocumentRange != null)
+                    {
+                        return tp.DocumentRange.GetText(512) ?? string.Empty;
+                    }
+                }
+            }
+            catch
+            {
+            }
             return null;
+        }
+
+        private static bool IsInputElementAlive(ElementMatch input)
+        {
+            if (input == null || input.Element == null) return false;
+            try
+            {
+                if (input.Element.Current.IsOffscreen) return false;
+                System.Windows.Rect br = input.Element.Current.BoundingRectangle;
+                return !br.IsEmpty && br.Width > 20 && br.Height > 12;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static ElementMatch WaitForStableInput(
+            IntPtr hwnd,
+            SelectorConfig cfg,
+            ElementMatch current,
+            int maxWaitMs,
+            out bool reloaded,
+            out ScanResult lastScan)
+        {
+            lastScan = null;
+            if (IsInputElementAlive(current))
+            {
+                reloaded = false;
+                return current;
+            }
+            reloaded = true;
+            Stopwatch sw = Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < maxWaitMs)
+            {
+                try
+                {
+                    lastScan = ScanWindow(hwnd, cfg);
+                    ElementMatch fresh = PickBestSingle(lastScan.Inputs, true);
+                    if (IsInputElementAlive(fresh))
+                    {
+                        Thread.Sleep(350);
+                        if (IsInputElementAlive(fresh))
+                        {
+                            return fresh;
+                        }
+                    }
+                }
+                catch
+                {
+                }
+                Thread.Sleep(250);
+            }
+            return null;
+        }
+
+        private static bool FocusAndClickLiveInput(
+            IntPtr hwnd,
+            SelectorConfig cfg,
+            ref ElementMatch input,
+            int maxWaitMs,
+            ref bool pageReloaded)
+        {
+            bool dummyAttach;
+            WindowUtils.FocusWindow(hwnd, out dummyAttach);
+            bool didReload;
+            ScanResult scan;
+            input = WaitForStableInput(hwnd, cfg, input, maxWaitMs, out didReload, out scan);
+            if (didReload) pageReloaded = true;
+            if (input == null) return false;
+
+            bool focusedInput = false;
+            try
+            {
+                input.Element.SetFocus();
+                focusedInput = true;
+                Thread.Sleep(80);
+            }
+            catch
+            {
+            }
+            if (ClickInputElement(input))
+            {
+                focusedInput = true;
+            }
+            // Wait briefly and check if the click itself woke an idle page and triggered a reload
+            Thread.Sleep(260);
+            if (!IsInputElementAlive(input))
+            {
+                pageReloaded = true;
+                input = WaitForStableInput(hwnd, cfg, null, maxWaitMs, out didReload, out scan);
+                if (input == null) return false;
+                try
+                {
+                    input.Element.SetFocus();
+                    focusedInput = true;
+                    Thread.Sleep(80);
+                }
+                catch
+                {
+                }
+                if (ClickInputElement(input))
+                {
+                    focusedInput = true;
+                }
+            }
+            return focusedInput;
+        }
+
+        private static bool VerifyInputHasTextOrSendReady(
+            IntPtr hwnd,
+            SelectorConfig cfg,
+            ElementMatch input,
+            int waitMs,
+            out ElementMatch enabledSendBtn,
+            out int copyCountBeforeSubmit)
+        {
+            enabledSendBtn = null;
+            copyCountBeforeSubmit = 0;
+            Stopwatch sw = Stopwatch.StartNew();
+            do
+            {
+                string curVal = TryReadInputValue(input);
+                bool hasText = !string.IsNullOrEmpty(curVal) && curVal.Trim().Length > 0;
+                try
+                {
+                    ScanResult s = ScanWindow(hwnd, cfg);
+                    copyCountBeforeSubmit = s.Copies.Count;
+                    ElementMatch candSend = PickBestSingle(s.Sends, true);
+                    bool sendReady = false;
+                    if (candSend != null && candSend.Element != null)
+                    {
+                        try
+                        {
+                            sendReady = candSend.Element.Current.IsEnabled;
+                        }
+                        catch
+                        {
+                        }
+                    }
+                    if (sendReady)
+                    {
+                        enabledSendBtn = candSend;
+                        return true;
+                    }
+                    if (hasText)
+                    {
+                        return true;
+                    }
+                }
+                catch
+                {
+                    if (hasText) return true;
+                }
+                if (sw.ElapsedMilliseconds >= waitMs) break;
+                Thread.Sleep(150);
+            }
+            while (sw.ElapsedMilliseconds < waitMs);
+            return false;
         }
 
         private static bool ClickInputElement(ElementMatch input)
@@ -2775,36 +2966,34 @@ namespace TavernGeminiDesktop
             SelectorStore store)
         {
             SelectorConfig cfg = store.GetConfig();
-            ScanResult scan = ScanWindow(hwnd, cfg);
-            ElementMatch input = PickBestSingle(scan.Inputs, true);
-            ElementMatch sendBtn = PickBestSingle(scan.Sends, true);
 
+            // Focus target window FIRST so an idle page reload begins before we capture UIA elements
             bool usedAttach;
             bool focused = WindowUtils.FocusWindow(hwnd, out usedAttach);
             if (!focused)
             {
                 throw new InvalidOperationException("Failed to bring target window to foreground for paste");
             }
-            // Give Chromium renderer time to complete window activation before input events
-            Thread.Sleep(120);
+            // Give Chromium renderer time to complete window activation before scanning/input events
+            Thread.Sleep(150);
 
-            bool focusedInput = false;
-            if (input != null)
+            ScanResult scan = ScanWindow(hwnd, cfg);
+            ElementMatch input = PickBestSingle(scan.Inputs, true);
+            ElementMatch sendBtn = PickBestSingle(scan.Sends, true);
+
+            bool pageReloaded = false;
+            bool focusedInput = FocusAndClickLiveInput(hwnd, cfg, ref input, 7000, ref pageReloaded);
+            if (input == null)
             {
-                try
-                {
-                    input.Element.SetFocus();
-                    focusedInput = true;
-                    Thread.Sleep(80);
-                }
-                catch
-                {
-                }
-                // Always click inside the editor once so Blink places the text caret reliably
-                if (ClickInputElement(input))
-                {
-                    focusedInput = true;
-                }
+                Dictionary<string, object> notReady = new Dictionary<string, object>();
+                notReady.Add("ok", false);
+                notReady.Add("focusedTarget", focused);
+                notReady.Add("usedAttachThreadInput", usedAttach);
+                notReady.Add("inputFound", false);
+                notReady.Add("focusedInput", false);
+                notReady.Add("pageReloaded", pageReloaded);
+                notReady.Add("error", "Gemini 输入框未就绪（页面可能仍在刷新或未打开对话界面），已取消粘贴。");
+                return notReady;
             }
 
             string fullText = text ?? string.Empty;
@@ -2838,29 +3027,29 @@ namespace TavernGeminiDesktop
 
             bool restored = false;
             int skippedFormats = 0;
+            bool entryConfirmed = false;
+            ElementMatch enabledSendBtn = null;
+            int copyCountBeforeSubmit = scan.Copies.Count;
 
-            if (!string.IsNullOrEmpty(skillName))
+            for (int entryPass = 0; entryPass < 2; entryPass++)
             {
-                // First attempt: real Shift+2 keystroke opens Gemini's @ Skills dropdown reliably
-                ClipboardHelper.SendAtKey();
-                for (int attempt = 0; attempt < 8; attempt++)
+                skillChipTriggered = false;
+                skillChipMatchedName = null;
+
+                if (entryPass > 0)
                 {
-                    Thread.Sleep(160);
-                    if (TryInvokeAtMentionSkill(hwnd, skillName, out skillChipMatchedName))
+                    Thread.Sleep(400);
+                    input = null;
+                    focusedInput = FocusAndClickLiveInput(hwnd, cfg, ref input, 6000, ref pageReloaded);
+                    if (input == null)
                     {
-                        skillChipTriggered = true;
-                        Thread.Sleep(300);
                         break;
                     }
                 }
 
-                // Second attempt: re-click editor, clear any stray char, and retry real Shift+2
-                // (Ctrl+V "@" does NOT open Gemini's @ popup menu reliably).
-                if (!skillChipTriggered)
+                if (!string.IsNullOrEmpty(skillName))
                 {
-                    ClickInputElement(input);
-                    ClipboardHelper.SendCtrlAAndBackspace();
-                    Thread.Sleep(140);
+                    // First attempt: real Shift+2 keystroke opens Gemini's @ Skills dropdown reliably
                     ClipboardHelper.SendAtKey();
                     for (int attempt = 0; attempt < 8; attempt++)
                     {
@@ -2872,40 +3061,104 @@ namespace TavernGeminiDesktop
                             break;
                         }
                     }
-                }
 
-                if (skillChipTriggered)
-                {
-                    if (!string.IsNullOrEmpty(remainderText))
+                    // Second attempt: re-validate live editor, clear any stray char, and retry real Shift+2
+                    if (!skillChipTriggered)
                     {
-                        bool remRestored;
-                        int remSkipped;
-                        TryPasteChunk(" " + remainderText, out remRestored, out remSkipped);
-                        restored = remRestored;
+                        if (!IsInputElementAlive(input))
+                        {
+                            focusedInput = FocusAndClickLiveInput(hwnd, cfg, ref input, 6000, ref pageReloaded);
+                        }
+                        if (input != null && IsInputElementAlive(input))
+                        {
+                            ClickInputElement(input);
+                            ClipboardHelper.SendCtrlAAndBackspace();
+                            Thread.Sleep(140);
+                            ClipboardHelper.SendAtKey();
+                            for (int attempt = 0; attempt < 8; attempt++)
+                            {
+                                Thread.Sleep(160);
+                                if (TryInvokeAtMentionSkill(hwnd, skillName, out skillChipMatchedName))
+                                {
+                                    skillChipTriggered = true;
+                                    Thread.Sleep(300);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    if (skillChipTriggered)
+                    {
+                        if (!string.IsNullOrEmpty(remainderText))
+                        {
+                            bool remRestored;
+                            int remSkipped;
+                            TryPasteChunk(hwnd, " " + remainderText, out remRestored, out remSkipped);
+                            restored = remRestored;
+                            skippedFormats = remSkipped;
+                        }
+                    }
+                    else
+                    {
+                        if (!IsInputElementAlive(input) || NativeMethods.GetForegroundWindow() != hwnd)
+                        {
+                            focusedInput = FocusAndClickLiveInput(hwnd, cfg, ref input, 6000, ref pageReloaded);
+                        }
+                        if (input != null && IsInputElementAlive(input))
+                        {
+                            // Clean up any partial '@' / fullwidth '＠' and ALWAYS preserve leading "@"
+                            string curVal = TryReadInputValue(input);
+                            if (!string.IsNullOrEmpty(curVal))
+                            {
+                                ClipboardHelper.SendCtrlAAndBackspace();
+                                Thread.Sleep(100);
+                            }
+                            bool remRestored;
+                            int remSkipped;
+                            TryPasteChunk(hwnd, "@" + skillName + " " + remainderText, out remRestored, out remSkipped);
+                            restored = remRestored;
+                            skippedFormats = remSkipped;
+                        }
                     }
                 }
                 else
                 {
-                    // Clean up any partial '@' / fullwidth '＠' and ALWAYS preserve leading "@"
-                    string curVal = TryReadInputValue(input);
-                    if (!string.IsNullOrEmpty(curVal))
+                    if (!TryPasteChunk(hwnd, fullText, out restored, out skippedFormats))
                     {
-                        ClipboardHelper.SendCtrlAAndBackspace();
-                        Thread.Sleep(100);
+                        if (entryPass == 0)
+                        {
+                            continue;
+                        }
+                        throw new InvalidOperationException("Failed to write CF_UNICODETEXT to clipboard");
                     }
-                    bool remRestored;
-                    int remSkipped;
-                    TryPasteChunk("@" + skillName + " " + remainderText, out remRestored, out remSkipped);
-                    restored = remRestored;
-                    skippedFormats = remSkipped;
+                }
+
+                entryConfirmed = VerifyInputHasTextOrSendReady(
+                    hwnd,
+                    cfg,
+                    input,
+                    900,
+                    out enabledSendBtn,
+                    out copyCountBeforeSubmit);
+                if (entryConfirmed)
+                {
+                    break;
                 }
             }
-            else
+
+            if (!entryConfirmed)
             {
-                if (!TryPasteChunk(fullText, out restored, out skippedFormats))
-                {
-                    throw new InvalidOperationException("Failed to write CF_UNICODETEXT to clipboard");
-                }
+                Dictionary<string, object> failedEntry = new Dictionary<string, object>();
+                failedEntry.Add("ok", false);
+                failedEntry.Add("focusedTarget", focused);
+                failedEntry.Add("usedAttachThreadInput", usedAttach);
+                failedEntry.Add("inputFound", input != null);
+                failedEntry.Add("focusedInput", focusedInput);
+                failedEntry.Add("pageReloaded", pageReloaded);
+                failedEntry.Add("copyCountBeforeSubmit", copyCountBeforeSubmit);
+                failedEntry.Add("error", "Gemini 页面可能刚刷新导致输入未写入输入框，已中止自动发送以避免误操作，请确认页面就绪后重试。");
+                return failedEntry;
             }
 
             string submitMethod = "none";
@@ -2913,7 +3166,24 @@ namespace TavernGeminiDesktop
             {
                 Thread.Sleep(80);
                 bool invoked = false;
-                if (sendBtn != null)
+                if (enabledSendBtn != null)
+                {
+                    try
+                    {
+                        if (enabledSendBtn.Element.Current.IsEnabled)
+                        {
+                            invoked = TryInvoke(enabledSendBtn.Element);
+                            if (invoked)
+                            {
+                                submitMethod = "uia-send-button";
+                            }
+                        }
+                    }
+                    catch
+                    {
+                    }
+                }
+                if (!invoked && sendBtn != null)
                 {
                     try
                     {
@@ -2947,7 +3217,7 @@ namespace TavernGeminiDesktop
                     {
                     }
                 }
-                if (!invoked)
+                if (!invoked && NativeMethods.GetForegroundWindow() == hwnd)
                 {
                     ClipboardHelper.SendEnter(useCtrlEnter);
                     submitMethod = useCtrlEnter ? "ctrl-enter" : "enter";
@@ -2960,6 +3230,8 @@ namespace TavernGeminiDesktop
             res.Add("usedAttachThreadInput", usedAttach);
             res.Add("inputFound", input != null);
             res.Add("focusedInput", focusedInput);
+            res.Add("pageReloaded", pageReloaded);
+            res.Add("copyCountBeforeSubmit", copyCountBeforeSubmit);
             res.Add("clipboardRestored", restored);
             res.Add("skippedClipboardFormats", skippedFormats);
             res.Add("submitMethod", submitMethod);

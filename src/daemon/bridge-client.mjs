@@ -332,7 +332,7 @@ export class BridgeClient extends EventEmitter {
   }
 
   async sendText(text, targetHwnd) {
-    return this.sendCommand('send-text', { text, ...(targetHwnd ? { targetHwnd } : {}) }, 25_000);
+    return this.sendCommand('send-text', { text, ...(targetHwnd ? { targetHwnd } : {}) }, 35_000);
   }
 
   async readReply(targetHwnd) {

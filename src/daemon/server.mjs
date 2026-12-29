@@ -200,8 +200,14 @@ export async function createModeCDaemon(overrides = {}) {
     if (!bridge.isExePresent()) return;
     const startedAt = Date.now();
     const MAX_WAIT_MS = 360_000;
+    const MAX_READBACK_ATTEMPTS = 3;
+    const MIN_READBACK_COOLDOWN_MS = 6000;
     let sawBusy = false;
     let busyCheck = false;
+    let effectiveBaselineCopyCount = Math.max(0, Number(baselineCopyCount) || 0);
+    let lastReadAt = 0;
+    let readAttempts = 0;
+    let lastSkippedText = '';
 
     autoReadbackTimer = setInterval(async () => {
       if (busyCheck) return;
@@ -213,7 +219,7 @@ export async function createModeCDaemon(overrides = {}) {
       const elapsedMs = Date.now() - startedAt;
       if (elapsedMs > MAX_WAIT_MS) {
         stopAutoReadback();
-        stateMachine.advanceStage('waiting_reply', '自动回读超时（3 分钟），可手动点「从桌面端抓回回复」或粘贴提交');
+        stateMachine.advanceStage('waiting_reply', '自动回读超时（6 分钟），可手动点「从桌面端抓回回复」或粘贴提交');
         return;
       }
 
@@ -240,9 +246,11 @@ export async function createModeCDaemon(overrides = {}) {
         const looksFinished =
           probe.copyFound &&
           elapsedMs >= 3000 &&
-          (copyCount > baselineCopyCount || (sawBusy && elapsedMs >= 4000));
+          (copyCount > effectiveBaselineCopyCount || (sawBusy && elapsedMs >= 4000));
 
         if (!looksFinished) return;
+        if (readAttempts >= MAX_READBACK_ATTEMPTS) return;
+        if (lastReadAt > 0 && Date.now() - lastReadAt < MIN_READBACK_COOLDOWN_MS) return;
 
         // Brief settle debounce before invoking Copy button
         await new Promise((r) => setTimeout(r, 900));
@@ -251,9 +259,21 @@ export async function createModeCDaemon(overrides = {}) {
           return;
         }
 
+        readAttempts += 1;
+        lastReadAt = Date.now();
         const replyRes = await bridge.readReply(targetHwnd);
         const extracted = String(replyRes.text || replyRes.reply || replyRes.content || '').trim();
-        if (!replyRes.ok || !extracted) return;
+        if (!replyRes.ok || !extracted) {
+          effectiveBaselineCopyCount = Math.max(effectiveBaselineCopyCount, copyCount);
+          sawBusy = false;
+          return;
+        }
+
+        if (lastSkippedText && extracted === lastSkippedText) {
+          effectiveBaselineCopyCount = Math.max(effectiveBaselineCopyCount, copyCount);
+          sawBusy = false;
+          return;
+        }
 
         // In folder mode, skip short receipt lines or file-read error/refusal notices (never pollute story log!)
         if (
@@ -265,6 +285,14 @@ export async function createModeCDaemon(overrides = {}) {
           if (/未能读取\s*to_gemini\/turn_bundle\.md|尚未生成\s*from_gemini\/out_/i.test(extracted)) {
             stopAutoReadback();
             stateMachine.advanceStage('error', 'Gemini 未能读取或写入文件（请检查左侧提示并调整内容后重试）', extracted.slice(0, 180));
+            return;
+          }
+          // Advance baseline so we never re-click Copy & churn the clipboard on the same old receipt
+          effectiveBaselineCopyCount = Math.max(effectiveBaselineCopyCount, copyCount);
+          sawBusy = false;
+          lastSkippedText = extracted;
+          if (folder.enabled && extracted.includes(turnNonce)) {
+            await folder.scanNow();
           }
           return;
         }
@@ -557,8 +585,13 @@ export async function createModeCDaemon(overrides = {}) {
         }
         autoSent = Boolean(sendRes.ok);
         if (!sendRes.ok) autoSendError = sendRes.error || null;
-        else if (sendRes.skillChipTriggered === false) {
-          autoSendError = `未能自动选中 @${activeSkillName} 技能标签（请确认 Gemini 桌面端已上传并启用该 Skill）`;
+        else {
+          if (typeof sendRes.copyCountBeforeSubmit === 'number' && Number.isFinite(sendRes.copyCountBeforeSubmit)) {
+            baselineCopyCount = Math.max(baselineCopyCount, sendRes.copyCountBeforeSubmit);
+          }
+          if (sendRes.skillChipTriggered === false) {
+            autoSendError = `未能自动选中 @${activeSkillName} 技能标签（请确认 Gemini 桌面端已上传并启用该 Skill）`;
+          }
         }
       }
 
@@ -568,7 +601,9 @@ export async function createModeCDaemon(overrides = {}) {
           ? autoSendError
             ? `已发送，但 ${autoSendError}`
             : `已触发 @${activeSkillName} 读取 turn_bundle.md，等待 from_gemini/out_${turn.turnNonce}.md（或自动抓取）`
-          : `已写入 to_gemini/turn_bundle.md，请发送短触发词（等待 out_${turn.turnNonce}.md）`,
+          : autoSendError
+            ? `未能自动发送到 Gemini 桌面端：${autoSendError}（已写入 turn_bundle.md）`
+            : `已写入 to_gemini/turn_bundle.md，请发送短触发词（等待 out_${turn.turnNonce}.md）`,
       );
       if (autoSent) {
         startAutoReadback({ turnNonce: turn.turnNonce, targetHwnd, baselineCopyCount, folderFallback: true });
@@ -610,6 +645,9 @@ export async function createModeCDaemon(overrides = {}) {
           compiledPrompt: compiled.promptText,
           state: getFullState(),
         };
+      }
+      if (typeof sendRes.copyCountBeforeSubmit === 'number' && Number.isFinite(sendRes.copyCountBeforeSubmit)) {
+        baselineCopyCount = Math.max(baselineCopyCount, sendRes.copyCountBeforeSubmit);
       }
       stateMachine.advanceStage('waiting_reply', '已发送，正在自动监听 Gemini 桌面端生成完成并抓回回复');
       startAutoReadback({ turnNonce: turn.turnNonce, targetHwnd, baselineCopyCount, folderFallback: false });
