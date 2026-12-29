@@ -31,7 +31,6 @@ async function main() {
     selectedPresetIds: ['story-writer-enhanced', 'output-contract'],
     includeFolderProtocol: true,
     includeMvuContract: true,
-    cardSummary: '',
     staticBlocks: [],
     customNotes: '',
   });
@@ -53,7 +52,7 @@ async function main() {
       '用于沉浸式中文互动小说与角色扮演的酒馆写作预设技能包，并附带仅限 Gemini Desktop App 桌面端 Task 和 Connected folders 可选使用的单向文件读写协议。纯聊天模式下零挂载运行。',
     includeFolderProtocol: true,
     includeMvuContract: true,
-    customNotes: '桌面端开启 Connected folders 时按 to_gemini/turn_bundle.md -> from_gemini/out_<nonce>.md 协作；Web 版请直接使用聊天输出。',
+    customNotes: '桌面端开启 Connected folders 时按 to_gemini/turn_<turn_nonce>_part01..N.md -> from_gemini/out_<nonce>.md（带 parts_read 核验）协作；Web 版请直接使用聊天输出。',
   });
 
   const desktopZipPath = path.join(OUT_ROOT, 'tavern-rp-writer-desktop-folder.zip');

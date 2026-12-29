@@ -946,7 +946,6 @@ export class TavernAdapter {
     this._ensureInit();
     const config = this.storage.getConfig();
     const activePreset = this.getActivePreset(config);
-    const activeCard = this.getActiveCard(config);
     const staticBlocks = [];
     if (activePreset) {
       for (const p of activePreset.prompts || []) {
@@ -962,18 +961,7 @@ export class TavernAdapter {
         });
       }
     }
-    const cardSummary = activeCard
-      ? [
-          `角色：${activeCard.name}`,
-          activeCard.tags?.length ? `标签：${activeCard.tags.join('、')}` : '',
-          activeCard.embeddedLorebook?.entries?.length
-            ? `内嵌世界书条目：${activeCard.embeddedLorebook.entries.length} 条`
-            : '',
-        ]
-          .filter(Boolean)
-          .join(' | ')
-      : '';
-    return { staticBlocks, cardSummary, presetName: activePreset?.name || null };
+    return { staticBlocks, cardSummary: '', presetName: activePreset?.name || null };
   }
 
   _selectTriggeredLoreEntries(config, activeCard, recentTurns, userInput) {

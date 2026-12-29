@@ -413,6 +413,7 @@
           (raw.bridge && (raw.bridge.winBridgeAvailable || (raw.bridge.winBridge && raw.bridge.winBridge.available)))
       ),
       skillStatus: raw.skillStatus || null,
+      pendingUnverifiedReply: raw.pendingUnverifiedReply || null,
     });
   }
 
@@ -1045,6 +1046,28 @@
     });
   }
 
+  function actionFolderProof(kind) {
+    var path = kind === 'accept' ? '/api/mode-c/folder-proof/accept' : '/api/mode-c/folder-proof/retry';
+    return withBusy('proof', function () {
+      return api(path, { method: 'POST', body: {} })
+        .then(function (res) {
+          if (res && res.instruction) {
+            appState.manualPromptDraft = res.instruction;
+          }
+          if (res && res.state) applyIncomingState(res.state, true);
+          else void refreshState();
+          if (kind === 'accept') {
+            toast('已强制采用该回复并入库', 'ok');
+          } else {
+            toast(res && res.autoSent ? '已向 Gemini 重发补读指令' : '已生成补读指令，可复制发送至 Gemini', 'info');
+          }
+        })
+        .catch(function (err) {
+          toast('操作失败：' + err.message, 'error');
+        });
+    });
+  }
+
   function transportLabel(id) {
     for (var i = 0; i < TRANSPORT_OPTIONS.length; i++) {
       if (TRANSPORT_OPTIONS[i].id === id) return TRANSPORT_OPTIONS[i].label;
@@ -1471,6 +1494,39 @@
     ]);
   }
 
+  function renderProofAlertBanner() {
+    var p = appState.data.pendingUnverifiedReply;
+    if (!p) return null;
+    var missingList = Array.isArray(p.missingParts) ? p.missingParts : [];
+    var missingNames = missingList.map(function (m) {
+      var fp = String((m && m.partFile) || '');
+      var idx = fp.lastIndexOf('/');
+      return idx >= 0 ? fp.slice(idx + 1) : fp;
+    }).join('、');
+    return el('div', { className: 'mc-desync-banner' }, [
+      el('div', { className: 'mc-desync-text' }, [
+        el('strong', { textContent: '全读核验未通过：' }),
+        el('span', { textContent: '仅核验 ' + p.matchedCount + '/' + p.expectedCount + ' 份（漏读 ' + (missingNames || '未知分片') + '），已拦截入库。' }),
+      ]),
+      el('div', { className: 'mc-desync-actions' }, [
+        el('button', {
+          type: 'button',
+          className: 'mc-btn mc-btn-sm warn',
+          textContent: '补读重试',
+          disabled: Boolean(appState.busy.proof),
+          onClick: function () { void actionFolderProof('retry'); },
+        }),
+        el('button', {
+          type: 'button',
+          className: 'mc-btn mc-btn-sm ok',
+          textContent: '仍采用此回复',
+          disabled: Boolean(appState.busy.proof),
+          onClick: function () { void actionFolderProof('accept'); },
+        }),
+      ]),
+    ]);
+  }
+
   function renderDrawerHeader(title, badge) {
     return el('div', { className: 'mc-drawer-header' }, [
       el('div', { className: 'mc-drawer-title' }, [el('span', { textContent: title }), badge || null]),
@@ -1877,7 +1933,7 @@
 
       el('div', { className: 'mc-section' }, [
         el('div', { className: 'mc-section-title', textContent: '酒馆预设静态块' }),
-        el('div', { className: 'mc-note info', textContent: '已默认不再打包进 Skill（每轮 turn_bundle.md 已动态包含完整预设，避免重复吃 Token 与未展开宏干扰）。' }),
+        el('div', { className: 'mc-note info', textContent: '已默认不再打包进 Skill（每轮输入分片 to_gemini/turn_<nonce>_part01..N.md 已动态包含完整预设，避免重复吃 Token 与未展开宏干扰）。' }),
       ]),
 
       el('div', { className: 'mc-section' }, [
@@ -2038,6 +2094,8 @@
     rootEl.appendChild(renderPillCapsule());
     var desyncBanner = renderDesyncBanner();
     if (desyncBanner) rootEl.appendChild(desyncBanner);
+    var proofBanner = renderProofAlertBanner();
+    if (proofBanner) rootEl.appendChild(proofBanner);
 
     if (appState.activeDrawer && !appState.pillMode) {
       rootEl.appendChild(el('div', { className: 'mc-sheet-backdrop', onClick: closeDrawer }));

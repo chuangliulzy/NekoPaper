@@ -10,6 +10,11 @@ import {
 import { buildPromptPaddingBlock } from './prompt-padding.mjs';
 
 const DEFAULT_POLL_INTERVAL_MS = 1200;
+const DEFAULT_SETTLE_MS = 350;
+const DEFAULT_MAX_PART_BYTES = 28 * 1024;
+const DEFAULT_MAX_PART_LINES = 400;
+const PROOF_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const MAX_EXPECTED_PROOFS = 50;
 
 function writeFileAtomic(filePath, content) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
@@ -27,13 +32,134 @@ function writeFileAtomic(filePath, content) {
   }
 }
 
-function parseFrontmatterNonce(text) {
-  if (typeof text !== 'string') return null;
+export function generateReadProofCode() {
+  const bytes = crypto.randomBytes(4);
+  let code = '';
+  for (let i = 0; i < 4; i++) {
+    code += PROOF_ALPHABET[bytes[i] % PROOF_ALPHABET.length];
+  }
+  return code;
+}
+
+export function parseReadProofTokens(raw) {
+  if (!raw) return [];
+  const joined = Array.isArray(raw) ? raw.map((x) => String(x ?? '')).join(' ') : String(raw);
+  return joined
+    .split(/[^A-Za-z0-9]+/)
+    .map((t) => t.trim().toUpperCase())
+    .filter(Boolean);
+}
+
+function sliceLineByUtf8Bytes(line, maxBytes) {
+  const pieces = [];
+  let current = '';
+  let currentBytes = 0;
+  for (const ch of Array.from(line)) {
+    const chBytes = Buffer.byteLength(ch, 'utf8');
+    if (current && currentBytes + chBytes > maxBytes) {
+      pieces.push(current);
+      current = ch;
+      currentBytes = chBytes;
+    } else {
+      current += ch;
+      currentBytes += chBytes;
+    }
+  }
+  if (current) pieces.push(current);
+  return pieces.length > 0 ? pieces : [''];
+}
+
+export function splitContentIntoParts(fullText, { maxBytes = DEFAULT_MAX_PART_BYTES, maxLines = DEFAULT_MAX_PART_LINES } = {}) {
+  const normalized = String(fullText ?? '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  if (!normalized) return [''];
+  const totalBytes = Buffer.byteLength(normalized, 'utf8');
+  const lines = normalized.split('\n');
+  if (totalBytes <= maxBytes && lines.length <= maxLines) {
+    return [normalized];
+  }
+
+  const softHeadingBytes = Math.floor(maxBytes * 0.55);
+  const softHeadingLines = Math.floor(maxLines * 0.55);
+  const softBlankBytes = Math.floor(maxBytes * 0.82);
+  const softBlankLines = Math.floor(maxLines * 0.82);
+
+  const chunks = [];
+  let curLines = [];
+  let curBytes = 0;
+
+  function flush() {
+    if (curLines.length === 0) return;
+    const text = curLines.join('\n').replace(/^\n+|\n+$/g, '');
+    if (text.length > 0) chunks.push(text);
+    curLines = [];
+    curBytes = 0;
+  }
+
+  for (const rawLine of lines) {
+    const lineBytes = Buffer.byteLength(rawLine, 'utf8');
+    if (lineBytes > maxBytes) {
+      flush();
+      const pieces = sliceLineByUtf8Bytes(rawLine, maxBytes);
+      for (const piece of pieces) {
+        chunks.push(piece);
+      }
+      continue;
+    }
+
+    const addBytes = curLines.length === 0 ? lineBytes : lineBytes + 1;
+    const wouldExceedBytes = curBytes + addBytes > maxBytes;
+    const wouldExceedLines = curLines.length + 1 > maxLines;
+    const isHeading = /^#{1,3}\s+/.test(rawLine);
+    const isBlank = rawLine.trim() === '';
+
+    if (
+      curLines.length > 0 &&
+      (wouldExceedBytes ||
+        wouldExceedLines ||
+        (isHeading && (curBytes >= softHeadingBytes || curLines.length >= softHeadingLines)) ||
+        (isBlank && (curBytes >= softBlankBytes || curLines.length >= softBlankLines)))
+    ) {
+      flush();
+      if (isBlank) continue;
+    }
+
+    curLines.push(rawLine);
+    curBytes += curLines.length === 1 ? lineBytes : lineBytes + 1;
+  }
+  flush();
+
+  return chunks.length > 0 ? chunks : [normalized];
+}
+
+function parseFrontmatterMeta(text) {
+  if (typeof text !== 'string') return { turnNonce: null, partsRead: [] };
   const trimmed = text.replace(/^\uFEFF/, '');
   const fmMatch = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?/.exec(trimmed);
-  if (!fmMatch) return null;
-  const nonceMatch = /^turn_nonce\s*:\s*["']?([A-Za-z0-9._-]+)["']?\s*$/m.exec(fmMatch[1]);
-  return nonceMatch ? nonceMatch[1] : null;
+  if (!fmMatch) return { turnNonce: null, partsRead: [] };
+  const fm = fmMatch[1];
+
+  const nonceMatch = /^turn_nonce\s*:\s*["']?([A-Za-z0-9._-]+)["']?\s*$/m.exec(fm);
+  const turnNonce = nonceMatch ? nonceMatch[1] : null;
+
+  let partsRaw = '';
+  const inlineMatch = /^parts_read[ \t]*:[ \t]*([^\r\n]+)$/m.exec(fm);
+  if (inlineMatch && inlineMatch[1].trim() !== '') {
+    partsRaw = inlineMatch[1].trim();
+  } else {
+    const listMatch = /^parts_read[ \t]*:[ \t]*\r?\n((?:[ \t]*-[ \t]*[^\r\n]+\r?\n?)+)/m.exec(fm);
+    if (listMatch) {
+      partsRaw = listMatch[1]
+        .split(/\r?\n/)
+        .map((line) => line.replace(/^[ \t]*-[ \t]*/, '').trim())
+        .filter(Boolean)
+        .join('-');
+    }
+  }
+
+  return {
+    turnNonce,
+    partsRead: parseReadProofTokens(partsRaw),
+  };
 }
 
 function stripFrontmatter(text) {
@@ -42,13 +168,24 @@ function stripFrontmatter(text) {
 }
 
 /**
- * Extract turn_nonce and reply text from an immutable out_<nonce>.md or out_<nonce>.json file.
+ * Extract turn_nonce, retryAttempt, partsRead proofs, and reply text from
+ * an immutable out_<nonce>.md / out_<nonce>_r1.md / .json file.
  */
 export function parseReplyEnvelope(filename, rawContent) {
   const base = path.basename(filename);
-  const nameMatch = /^out_([A-Za-z0-9._-]+)\.(md|json)$/i.exec(base);
+  const nameMatch = /^out_([A-Za-z0-9._-]+?)(?:_r(\d+))?\.(md|json)$/i.exec(base);
   const filenameNonce = nameMatch ? nameMatch[1] : null;
-  const ext = nameMatch ? nameMatch[2].toLowerCase() : path.extname(base).toLowerCase().slice(1);
+  const retryAttempt = nameMatch && nameMatch[2] ? Number(nameMatch[2]) : 0;
+  const ext = nameMatch ? nameMatch[3].toLowerCase() : path.extname(base).toLowerCase().slice(1);
+
+  const normalizeNonce = (candidate) => {
+    const raw = candidate || filenameNonce;
+    if (!raw) return null;
+    if (retryAttempt > 0 && filenameNonce && raw === `${filenameNonce}_r${retryAttempt}`) {
+      return filenameNonce;
+    }
+    return raw;
+  };
 
   if (ext === 'json') {
     const parsed = JSON.parse(rawContent);
@@ -58,7 +195,8 @@ export function parseReplyEnvelope(filename, rawContent) {
         : typeof parsed.turnNonce === 'string'
           ? parsed.turnNonce
           : null;
-    const turnNonce = bodyNonce || filenameNonce;
+    const turnNonce = normalizeNonce(bodyNonce);
+    const partsRead = parseReadProofTokens(parsed.parts_read ?? parsed.partsRead ?? '');
     const replyText =
       typeof parsed.reply === 'string'
         ? parsed.reply
@@ -69,15 +207,19 @@ export function parseReplyEnvelope(filename, rawContent) {
             : '';
     return {
       turnNonce,
+      retryAttempt,
+      partsRead,
       replyText,
       format: 'json',
       metadata: parsed,
     };
   }
 
-  const fmNonce = parseFrontmatterNonce(rawContent);
+  const fm = parseFrontmatterMeta(rawContent);
   return {
-    turnNonce: fmNonce || filenameNonce,
+    turnNonce: normalizeNonce(fm.turnNonce),
+    retryAttempt,
+    partsRead: fm.partsRead,
     replyText: stripFrontmatter(rawContent).trim(),
     format: 'md',
     metadata: null,
@@ -89,9 +231,10 @@ export function parseReplyEnvelope(filename, rawContent) {
  *
  * Guarantees:
  * - Canonical Tavern data directory stays OUTSIDE the mounted folder.
- * - Daemon writes atomically to <mounted>/to_gemini/turn_bundle.md with YAML turn_nonce frontmatter.
- * - Watches/polls ONLY immutable <mounted>/from_gemini/out_<nonce>.md or .json files.
- * - ZERO deletes: processed files are moved to <mounted>/archive/ (never deleted).
+ * - Splits each turn into un-truncated ordered parts (<mounted>/to_gemini/turn_<nonce>_part01..NN.md)
+ *   with a unique random 4-char Proof-of-Read token at the end of every part.
+ * - Daemon strictly verifies `parts_read` in <mounted>/from_gemini/out_<nonce>.md before commit.
+ * - ZERO deletes: processed & rejected files are moved to <canonicalDataDir>/relay-archive/.
  * - Rejects cloud-synced directories (OneDrive/Google Drive/iCloud/Dropbox/Nutstore) with clear warning.
  */
 export class FolderChannel extends EventEmitter {
@@ -99,11 +242,21 @@ export class FolderChannel extends EventEmitter {
     super();
     this.canonicalDataDir = options.canonicalDataDir ? path.resolve(options.canonicalDataDir) : null;
     this.pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
+    this.settleMs = typeof options.settleMs === 'number' && options.settleMs >= 0 ? options.settleMs : DEFAULT_SETTLE_MS;
+    this.maxPartBytes =
+      typeof options.maxPartBytes === 'number' && options.maxPartBytes >= 512
+        ? Math.floor(options.maxPartBytes)
+        : DEFAULT_MAX_PART_BYTES;
+    this.maxPartLines =
+      typeof options.maxPartLines === 'number' && options.maxPartLines >= 10
+        ? Math.floor(options.maxPartLines)
+        : DEFAULT_MAX_PART_LINES;
     this.enabled = false;
     this.mountedPath = '';
     this.pollTimer = null;
     this.inFlightScan = false;
     this.seenFiles = new Set();
+    this.expectedProofs = new Map();
   }
 
   validatePath(rawPath) {
@@ -142,7 +295,11 @@ export class FolderChannel extends EventEmitter {
       root: this.mountedPath,
       toGemini: path.join(this.mountedPath, 'to_gemini'),
       fromGemini: path.join(this.mountedPath, 'from_gemini'),
-      archive: path.join(this.mountedPath, 'archive'),
+      // Keep historical archives outside the Gemini sandbox mount when canonicalDataDir is known
+      // so the mounted directory stays tiny and fast for Windows 11 24H2+ Connected Folders.
+      archive: this.canonicalDataDir
+        ? path.join(this.canonicalDataDir, 'relay-archive')
+        : path.join(this.mountedPath, 'archive'),
     };
   }
 
@@ -179,10 +336,11 @@ export class FolderChannel extends EventEmitter {
         readmePath,
         [
           'Tavern-Gemini-Desktop 可选挂载目录协议（仅限 Gemini 桌面端 Task -> Connected folders）',
-          '1. 只读读取: to_gemini/turn_bundle.md（内含 YAML turn_nonce）',
-          '2. 一次性写入不可变回传文件: from_gemini/out_<turn_nonce>.md（或 .json）',
-          '3. 聊天窗口仅回复一行短回执: 已写入 out_<turn_nonce>.md',
-          '4. 禁止删除或修改本目录内其他文件；已处理文件会被守护进程归档到 archive/。',
+          '1. 完整读取本轮全部输入分片: to_gemini/turn_<turn_nonce>_part01.md .. partNN.md（严禁跳读或用搜索抽取）',
+          '2. 收集每份分片末尾的 4 位核验码，按序写入回传文件头部 parts_read: "AAAA-BBBB-..."',
+          '3. 一次性写入不可变回传文件: from_gemini/out_<turn_nonce>.md（或 .json）',
+          '4. 聊天窗口仅回复一行短回执: 已写入 out_<turn_nonce>.md',
+          '5. 禁止删除或修改本目录内其他文件；历史轮次会被守护进程私下归档到挂载目录之外。',
         ].join('\n') + '\n',
       );
     }
@@ -199,7 +357,8 @@ export class FolderChannel extends EventEmitter {
   }
 
   /**
-   * Atomically write the compiled turn bundle to <mounted>/to_gemini/turn_bundle.md.
+   * Split and atomically write the compiled turn bundle into
+   * <mounted>/to_gemini/turn_<nonce>_part01.md .. partNN.md with per-part read proof tokens.
    */
   writeTurnBundle({ turnNonce, mode = 'rp', promptText, meta = {}, skillName = '' }) {
     if (!this.enabled || !this.mountedPath) {
@@ -212,24 +371,6 @@ export class FolderChannel extends EventEmitter {
     const cleanSkill = typeof skillName === 'string'
       ? skillName.trim().replace(/^\/+/, '').replace(/[^a-zA-Z0-9_-]/g, '')
       : '';
-    const frontmatterLines = [
-      '---',
-      `turn_nonce: "${turnNonce}"`,
-      `mode: "${mode}"`,
-      `created_at: "${nowIso}"`,
-      `expected_reply_file: "${expectedOutFile}"`,
-      ...(cleanSkill ? [`skill: "${cleanSkill}"`] : []),
-      ...(meta.cardName ? [`card: "${String(meta.cardName).replace(/"/g, '\\"')}"`] : []),
-      ...(meta.floorIndex !== undefined ? [`last_floor: ${Number(meta.floorIndex)}`] : []),
-      '---',
-    ];
-    const receiptInstruction = [
-      '## 桌面端挂载目录回传协议（单次写入 + 一行回执）',
-      `- 请先核对上方 \`turn_nonce: "${turnNonce}"\`。`,
-      `- 将本轮完整回复（正文及 \`<wave_options>\` / \`<memory_summary>\` / 可选 \`<update>\`）一次性写入不可变文件 \`${expectedOutFile}\`（保留 YAML \`turn_nonce\` 或直接使用该文件名）。`,
-      `- 聊天窗口只需回复一行短回执：\`已写入 out_${turnNonce}.md\``,
-      '- 请勿删除、覆盖或修改目录中的其他文件。',
-    ].join('\n');
 
     const rawPrompt = String(promptText || '');
     const filtered = filterSensitiveWordsToBopomofo(rawPrompt);
@@ -240,26 +381,216 @@ export class FolderChannel extends EventEmitter {
       filtered.text,
       bopoHint,
     ].filter((part) => Boolean(part && part.trim()));
-    const bundle = `${frontmatterLines.join('\n')}\n\n${receiptInstruction}\n\n---\n\n${bodyParts.join('\n\n')}\n`;
-    const bundlePath = path.join(dirs.toGemini, 'turn_bundle.md');
-    writeFileAtomic(bundlePath, bundle);
+    const fullBody = bodyParts.join('\n\n');
 
-    // Also archive a copy with nonce so debugging never loses history (zero deletes!)
-    const archiveBundlePath = path.join(dirs.archive, `sent_${turnNonce}.md`);
-    writeFileAtomic(archiveBundlePath, bundle);
+    const chunks = splitContentIntoParts(fullBody, {
+      maxBytes: this.maxPartBytes,
+      maxLines: this.maxPartLines,
+    });
+    const partCount = chunks.length;
+    const tokens = chunks.map(() => generateReadProofCode());
+    const partFilenames = chunks.map(
+      (_, idx) => `turn_${turnNonce}_part${String(idx + 1).padStart(2, '0')}.md`,
+    );
+    const partFiles = partFilenames.map((fn) => `to_gemini/${fn}`);
+    const partPaths = partFilenames.map((fn) => path.join(dirs.toGemini, fn));
+
+    const receiptInstruction = [
+      '## 桌面端挂载目录回传协议（全分片强制核验 + 单次写入 + 一行回执）',
+      `- 本轮完整上下文已拆分为 **${partCount} 份**不可变分片：${partFiles.map((f) => `\`${f}\``).join('、')}。`,
+      `- **必须按顺序逐份完整读取全部 ${partCount} 份文件**（严禁跳读，严禁使用 grep/findstr/tail/head 或脚本抽取核验码）。`,
+      `- 每份文件最末尾都有一个本轮一次性 4 位核验码；写入 \`${expectedOutFile}\` 时，**必须在顶部 YAML frontmatter 回填 \`parts_read: "${tokens.map(() => 'XXXX').join('-')}"\`（替换为各分片真实核验码，用 \`-\` 按序连接）**。`,
+      `- 守护进程会做硬核验：漏读或核验码不匹配将被直接拒绝入库并打回补读。`,
+      `- 聊天窗口只需回复一行短回执：\`已写入 out_${turnNonce}.md\``,
+      '- 请勿删除、覆盖或修改目录中的其他文件。',
+    ].join('\n');
+
+    for (let i = 0; i < partCount; i++) {
+      const k = i + 1;
+      const footer = `\n\n---\n本分片（第 ${k}/${partCount} 份）完整内容结束，核验码：${tokens[i]}\n`;
+      let content;
+      if (i === 0) {
+        const frontmatterLines = [
+          '---',
+          `turn_nonce: "${turnNonce}"`,
+          `mode: "${mode}"`,
+          `created_at: "${nowIso}"`,
+          `expected_reply_file: "${expectedOutFile}"`,
+          `part: "1/${partCount}"`,
+          `total_parts: ${partCount}`,
+          'part_files:',
+          ...partFiles.map((f) => `  - "${f}"`),
+          ...(cleanSkill ? [`skill: "${cleanSkill}"`] : []),
+          ...(meta.cardName ? [`card: "${String(meta.cardName).replace(/"/g, '\\"')}"`] : []),
+          ...(meta.floorIndex !== undefined ? [`last_floor: ${Number(meta.floorIndex)}`] : []),
+          '---',
+        ];
+        content = `${frontmatterLines.join('\n')}\n\n${receiptInstruction}\n\n---\n\n${chunks[i]}${footer}`;
+      } else {
+        const partFm = [
+          '---',
+          `turn_nonce: "${turnNonce}"`,
+          `part: "${k}/${partCount}"`,
+          `total_parts: ${partCount}`,
+          '---',
+        ].join('\n');
+        content = `${partFm}\n\n${chunks[i]}${footer}`;
+      }
+      writeFileAtomic(partPaths[i], content);
+    }
+
+    // Archive a single combined debug copy outside the mounted folder (zero deletes!)
+    const archiveBundleLines = [
+      '---',
+      `turn_nonce: "${turnNonce}"`,
+      `mode: "${mode}"`,
+      `created_at: "${nowIso}"`,
+      `expected_reply_file: "${expectedOutFile}"`,
+      `total_parts: ${partCount}`,
+      `read_proof_tokens: "${tokens.join('-')}"`,
+      'part_files:',
+      ...partFiles.map((f) => `  - "${f}"`),
+      ...(cleanSkill ? [`skill: "${cleanSkill}"`] : []),
+      ...(meta.cardName ? [`card: "${String(meta.cardName).replace(/"/g, '\\"')}"`] : []),
+      ...(meta.floorIndex !== undefined ? [`last_floor: ${Number(meta.floorIndex)}`] : []),
+      '---',
+      '',
+      receiptInstruction,
+      '',
+      '---',
+      '',
+      fullBody,
+      '',
+    ];
+    writeFileAtomic(path.join(dirs.archive, `sent_${turnNonce}.md`), archiveBundleLines.join('\n'));
+
+    // Store proof expectations (bounded LRU-style eviction)
+    this.expectedProofs.set(turnNonce, {
+      tokens,
+      partFiles,
+      partCount,
+      expectedOutFile,
+      retryCount: 0,
+      createdAt: Date.now(),
+    });
+    while (this.expectedProofs.size > MAX_EXPECTED_PROOFS) {
+      const oldestKey = this.expectedProofs.keys().next().value;
+      if (!oldestKey) break;
+      this.expectedProofs.delete(oldestKey);
+    }
+
+    // Rotate ALL older to_gemini/turn_*.md files (including legacy turn_bundle.md and previous parts)
+    // out of the mounted dir so Gemini's sandbox only sees the current turn's shards.
+    const currentSet = new Set(partFilenames);
+    try {
+      const existingInputs = fs.readdirSync(dirs.toGemini, { withFileTypes: true });
+      for (const entry of existingInputs) {
+        if (!entry.isFile()) continue;
+        if (currentSet.has(entry.name) || entry.name === '.gitkeep') continue;
+        if (!/^turn_.*\.md$/i.test(entry.name)) continue;
+        try {
+          this._archiveFile(dirs.archive, entry.name, path.join(dirs.toGemini, entry.name));
+        } catch {
+          // Non-fatal if an older file handle is momentarily held by the sandbox
+        }
+      }
+    } catch {
+      // Non-fatal
+    }
 
     const skillPrefix = cleanSkill ? `@${cleanSkill} ` : '';
     const instruction =
-      `${skillPrefix}请从头到尾完整重新读取最新的 to_gemini/turn_bundle.md（turn_nonce: ${turnNonce}，若截断请续读至末尾），` +
-      `直接生成本轮完整回复并一次性写入 ${expectedOutFile}；` +
-      `聊天框只需回复一行：已写入 out_${turnNonce}.md`;
+      partCount === 1
+        ? `${skillPrefix}请完整读取本轮输入文件 ${partFiles[0]}（turn_nonce: ${turnNonce}，严禁跳读或用搜索抽取），获取文末 4 位核验码填入输出文件顶部 parts_read，直接生成本轮完整回复并一次性写入 ${expectedOutFile}；聊天框只需回复一行：已写入 out_${turnNonce}.md`
+        : `${skillPrefix}请完整读取本轮全部 ${partCount} 份输入文件（${partFiles[0]} 至 ${partFiles[partCount - 1]}，缺一不可，turn_nonce: ${turnNonce}，严禁跳读或使用搜索/脚本抽取），收集每份文末 4 位核验码按序用 - 连接填入输出文件顶部 parts_read，直接生成本轮完整回复并一次性写入 ${expectedOutFile}；聊天框只需回复一行：已写入 out_${turnNonce}.md`;
 
-    this.emit('exported', { turnNonce, bundlePath, expectedOutFile, createdAt: nowIso });
+    this.emit('exported', {
+      turnNonce,
+      bundlePath: partPaths[0],
+      bundleRelPath: partFiles[0],
+      partPaths,
+      partFiles,
+      partCount,
+      expectedOutFile,
+      createdAt: nowIso,
+    });
     return {
-      bundlePath,
+      bundlePath: partPaths[0],
+      bundleRelPath: partFiles[0],
+      partPaths,
+      partFiles,
+      partCount,
+      readProofTokens: tokens,
       expectedOutFile,
       instruction,
     };
+  }
+
+  hasExpectedProofs(turnNonce) {
+    return this.expectedProofs.has(turnNonce);
+  }
+
+  getExpectedProofs(turnNonce) {
+    return this.expectedProofs.get(turnNonce) || null;
+  }
+
+  clearExpectedProofs(turnNonce) {
+    if (!turnNonce) return;
+    this.expectedProofs.delete(turnNonce);
+  }
+
+  verifyReplyProofs(turnNonce, partsRead) {
+    const providedTokens = parseReadProofTokens(partsRead);
+    const expected = this.expectedProofs.get(turnNonce);
+    if (!expected) {
+      return {
+        required: false,
+        verified: true,
+        expectedCount: 0,
+        matchedCount: 0,
+        missingParts: [],
+        providedTokens,
+      };
+    }
+    const providedSet = new Set(providedTokens);
+    const missingParts = [];
+    for (let i = 0; i < expected.tokens.length; i++) {
+      if (!providedSet.has(expected.tokens[i])) {
+        missingParts.push({
+          partIndex: i + 1,
+          partFile: expected.partFiles[i],
+        });
+      }
+    }
+    return {
+      required: true,
+      verified: missingParts.length === 0,
+      expectedCount: expected.partCount,
+      matchedCount: expected.partCount - missingParts.length,
+      missingParts,
+      providedTokens,
+    };
+  }
+
+  buildRetryInstruction({ turnNonce, missingParts, skillName = '' }) {
+    const expected = this.expectedProofs.get(turnNonce);
+    if (!expected) return null;
+    expected.retryCount += 1;
+    const retryAttempt = expected.retryCount;
+    const retryOutFile = `from_gemini/out_${turnNonce}_r${retryAttempt}.md`;
+    const missingList = Array.isArray(missingParts) && missingParts.length > 0
+      ? missingParts
+      : expected.partFiles.map((f, idx) => ({ partIndex: idx + 1, partFile: f }));
+    const missingDesc = missingList.map((m) => m.partFile).join('、');
+    const cleanSkill = typeof skillName === 'string'
+      ? skillName.trim().replace(/^\/+/, '').replace(/[^a-zA-Z0-9_-]/g, '')
+      : '';
+    const skillPrefix = cleanSkill ? `@${cleanSkill} ` : '';
+    const instruction =
+      `${skillPrefix}上一份回复未通过全读核验，缺失以下分片核验码：${missingDesc}。` +
+      `请立即完整读取缺失分片（严禁跳读或用搜索抽取），收集本轮全部 ${expected.partCount} 份分片文末的 4 位核验码按序用 - 连接填入顶部 parts_read，` +
+      `并将完整回复写入新文件 ${retryOutFile}（保留 turn_nonce: "${turnNonce}"）；聊天框只需回复一行：已写入 out_${turnNonce}_r${retryAttempt}.md`;
+    return { retryAttempt, retryOutFile, instruction };
   }
 
   start() {
@@ -278,8 +609,8 @@ export class FolderChannel extends EventEmitter {
   }
 
   /**
-   * Poll <mounted>/from_gemini/ for immutable out_<nonce>.md or .json files.
-   * Moves processed files into <mounted>/archive/ (zero deletes!).
+   * Poll <mounted>/from_gemini/ for immutable out_<nonce>.md / out_<nonce>_r1.md / .json files.
+   * Verifies `parts_read` proofs before emitting 'reply'; rejects incomplete reads to 'reply_rejected'.
    */
   async scanNow() {
     if (!this.enabled || !this.mountedPath || this.inFlightScan) return [];
@@ -295,6 +626,27 @@ export class FolderChannel extends EventEmitter {
         if (!/^out_[A-Za-z0-9._-]+\.(md|json)$/i.test(name)) continue;
         const fullPath = path.join(dirs.fromGemini, name);
         if (this.seenFiles.has(fullPath)) continue;
+
+        // Write-stability check: avoid yanking out_<nonce>.md while Gemini Desktop is still flushing/closing handle
+        let stat1;
+        try {
+          stat1 = fs.statSync(fullPath);
+        } catch {
+          continue;
+        }
+        if (!stat1 || stat1.size <= 0) continue;
+        if (this.settleMs > 0 && Date.now() - stat1.mtimeMs < this.settleMs) {
+          await new Promise((r) => setTimeout(r, this.settleMs));
+          let stat2;
+          try {
+            stat2 = fs.statSync(fullPath);
+          } catch {
+            continue;
+          }
+          if (!stat2 || stat2.size !== stat1.size || stat2.mtimeMs !== stat1.mtimeMs) {
+            continue;
+          }
+        }
 
         let raw;
         try {
@@ -314,12 +666,30 @@ export class FolderChannel extends EventEmitter {
         }
         if (!parsed.turnNonce) continue;
 
+        const verification = this.verifyReplyProofs(parsed.turnNonce, parsed.partsRead);
         this.seenFiles.add(fullPath);
+
+        if (verification.required && !verification.verified) {
+          const archivedPath = this._archiveFile(dirs.archive, `rejected_${name}`, fullPath);
+          this.emit('reply_rejected', {
+            ...parsed,
+            filename: name,
+            archivedPath,
+            verification,
+            receivedAt: new Date().toISOString(),
+          });
+          continue;
+        }
+
         const archivedPath = this._archiveFile(dirs.archive, name, fullPath);
+        if (verification.required) {
+          this.expectedProofs.delete(parsed.turnNonce);
+        }
         const payload = {
           ...parsed,
           filename: name,
           archivedPath,
+          verification,
           receivedAt: new Date().toISOString(),
         };
         found.push(payload);
@@ -342,8 +712,18 @@ export class FolderChannel extends EventEmitter {
     try {
       fs.renameSync(sourcePath, destPath);
     } catch {
-      // Cross-device fallback: copy instead of deleting
-      fs.copyFileSync(sourcePath, destPath);
+      // Cross-device (e.g. D:\NekoRelay -> C:\...\data\relay-archive) or locked-source fallback:
+      // copy atomically into archiveDir, then best-effort unlink source.
+      const tmpDest = `${destPath}.${process.pid}.${Date.now()}.${crypto.randomBytes(3).toString('hex')}.tmp`;
+      fs.copyFileSync(sourcePath, tmpDest);
+      fs.renameSync(tmpDest, destPath);
+      if (fs.existsSync(destPath)) {
+        try {
+          fs.unlinkSync(sourcePath);
+        } catch {
+          // Non-fatal if source handle is still briefly held
+        }
+      }
     }
     return destPath;
   }

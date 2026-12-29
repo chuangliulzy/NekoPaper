@@ -179,14 +179,31 @@ export async function createModeCDaemon(overrides = {}) {
   stateMachine.setEstimatedTokens(tavern.estimateCurrentConversationTokens());
 
   const sseClients = new Set();
+  const MAX_PROOF_AUTO_RETRIES = 1;
   let lastExtProbe = null;
   let lastWinProbe = null;
   let autoReadbackTimer = null;
+  let pendingUnverifiedReply = null;
+  let proofRetryInFlight = false;
   let server = null;
   let actualPort = config.port;
   let companionInboxTimer = null;
   let companionDispatchBusy = false;
   let registeredCompanionHwnd = null;
+
+  function serializePendingUnverifiedReply() {
+    if (!pendingUnverifiedReply) return null;
+    return {
+      turnNonce: pendingUnverifiedReply.turnNonce,
+      filename: pendingUnverifiedReply.filename,
+      expectedCount: pendingUnverifiedReply.expectedCount,
+      matchedCount: pendingUnverifiedReply.matchedCount,
+      missingParts: pendingUnverifiedReply.missingParts,
+      receivedAt: pendingUnverifiedReply.receivedAt,
+      retryCount: pendingUnverifiedReply.retryCount,
+      replyPreview: String(pendingUnverifiedReply.replyText || '').slice(0, 160),
+    };
+  }
 
   function stopAutoReadback() {
     if (autoReadbackTimer) {
@@ -276,13 +293,14 @@ export async function createModeCDaemon(overrides = {}) {
         }
 
         // In folder mode, skip short receipt lines or file-read error/refusal notices (never pollute story log!)
+        const folderReadErrRe = /未能读取\s*to_gemini\/turn_[A-Za-z0-9._-]+\.md|尚未生成\s*from_gemini\/out_/i;
         if (
           folderFallback &&
-          (/已写入\s*out_/i.test(extracted) ||
-            /未能读取\s*to_gemini\/turn_bundle\.md|尚未生成\s*from_gemini\/out_/i.test(extracted) ||
+          (/已写入\s*(?:from_gemini\/)?out_/i.test(extracted) ||
+            folderReadErrRe.test(extracted) ||
             extracted.length < 80)
         ) {
-          if (/未能读取\s*to_gemini\/turn_bundle\.md|尚未生成\s*from_gemini\/out_/i.test(extracted)) {
+          if (folderReadErrRe.test(extracted)) {
             stopAutoReadback();
             stateMachine.advanceStage('error', 'Gemini 未能读取或写入文件（请检查左侧提示并调整内容后重试）', extracted.slice(0, 180));
             return;
@@ -350,7 +368,7 @@ export async function createModeCDaemon(overrides = {}) {
   }
 
   function computeCurrentSkillStatus() {
-    const { staticBlocks, cardSummary, presetName } = tavern.getStaticBlocksForSkill();
+    const { staticBlocks, presetName } = tavern.getStaticBlocksForSkill();
     const skillCfg = stateMachine.state.skill;
     const selectedPresetIds =
       Array.isArray(skillCfg.selectedPresetIds) && skillCfg.selectedPresetIds.length > 0
@@ -375,7 +393,6 @@ export async function createModeCDaemon(overrides = {}) {
       includeMvuContract,
       customNotes,
       presetName,
-      cardSummary,
       staticBlockCount: staticBlocks.length,
       currentHash,
       lastExportedHash: lastHash,
@@ -398,12 +415,13 @@ export async function createModeCDaemon(overrides = {}) {
       lastExtProbe,
       lastWinProbe,
       skillStatus: computeCurrentSkillStatus(),
+      pendingUnverifiedReply: serializePendingUnverifiedReply(),
       storyRevision: tavern.getStoryRevision().revision,
       floorCount: tavern.getStoryRevision().floorCount,
     };
   }
 
-  function commitReplyWithGuard({ replyText, turnNonce, userInput, mode, trigger, source = 'manual' }) {
+  function commitReplyWithGuard({ replyText, turnNonce, userInput, mode, trigger, source = 'manual', detail = null }) {
     const guard = stateMachine.validateCommitNonce(turnNonce);
     if (!guard.allowed) {
       return {
@@ -438,7 +456,10 @@ export async function createModeCDaemon(overrides = {}) {
       mode: effectiveMode,
       receipt: res.receipt,
       addedTokens: res.addedTokens || 0,
+      detail,
     });
+    pendingUnverifiedReply = null;
+    folder.clearExpectedProofs(guard.nonce);
     stopAutoReadback();
     tavern.companionWeb?.notifyStateChanged();
 
@@ -472,14 +493,117 @@ export async function createModeCDaemon(overrides = {}) {
 
   // Forward folder channel replies into idempotent commit guard
   folder.on('reply', (payload) => {
-    stateMachine.updateFolderState({ lastImportedNonce: payload.turnNonce, lastError: null });
-    stateMachine.advanceStage('reading_reply', `读取到挂载目录回传: ${payload.filename}`);
+    pendingUnverifiedReply = null;
+    const reqProof = Boolean(payload.verification?.required);
+    const verifiedTag = reqProof
+      ? `（已核验 ${payload.verification.matchedCount}/${payload.verification.expectedCount} 分片全读）`
+      : '';
+    stateMachine.updateFolderState({
+      lastImportedNonce: payload.turnNonce,
+      lastVerifiedParts: reqProof
+        ? {
+            matched: payload.verification.matchedCount,
+            expected: payload.verification.expectedCount,
+            turnNonce: payload.turnNonce,
+          }
+        : null,
+      lastError: null,
+    });
+    stateMachine.advanceStage('reading_reply', `读取到挂载目录回传: ${payload.filename}${verifiedTag}`);
     commitReplyWithGuard({
       replyText: payload.replyText,
       turnNonce: payload.turnNonce,
       source: 'desktop_folder',
+      detail: reqProof
+        ? `回合已安全入库（已核验 ${payload.verification.matchedCount}/${payload.verification.expectedCount} 分片全读）`
+        : null,
     });
   });
+
+  folder.on('reply_rejected', async (payload) => {
+    const turnNonce = payload.turnNonce;
+    if (stateMachine.hasCommittedNonce(turnNonce) || stateMachine.isTurnCanceled(turnNonce)) {
+      return;
+    }
+    if (stateMachine.state.inFlightTurn?.turnNonce && stateMachine.state.inFlightTurn.turnNonce !== turnNonce) {
+      return;
+    }
+    stopAutoReadback();
+
+    const verification = payload.verification || { expectedCount: 0, matchedCount: 0, missingParts: [] };
+    const missingNames = (verification.missingParts || []).map((m) => path.basename(m.partFile)).join('、') || '未知分片';
+    const expected = folder.getExpectedProofs(turnNonce);
+    const currentRetryCount = expected?.retryCount ?? 0;
+
+    if (!proofRetryInFlight && expected && currentRetryCount < MAX_PROOF_AUTO_RETRIES && bridge.isExePresent()) {
+      proofRetryInFlight = true;
+      try {
+        const activeSkillName = stateMachine.state.skill?.skillName || 'tavern-rp-writer';
+        const retry = folder.buildRetryInstruction({
+          turnNonce,
+          missingParts: verification.missingParts,
+          skillName: activeSkillName,
+        });
+        if (retry) {
+          stateMachine.advanceStage(
+            'dispatching',
+            `分片全读核验未通过（漏读 ${missingNames}），正在自动打回补读并重写 ${retry.retryOutFile}`,
+          );
+          let targetHwnd = stateMachine.state.dock.targetHwnd;
+          if (!targetHwnd) {
+            try {
+              const listRes = await bridge.listWindows();
+              const found = (listRes?.windows || []).find((w) => w.isLikelyMainGemini || w.isGeminiProcess);
+              if (found?.hwnd) {
+                targetHwnd = found.hwnd;
+                stateMachine.updateDock({ targetHwnd });
+              }
+            } catch {
+              // non-fatal
+            }
+          }
+          let baselineCopyCount = 0;
+          try {
+            const preProbe = await bridge.probeUi(targetHwnd);
+            baselineCopyCount = Number(preProbe?.matchedCounts?.copy ?? 0);
+          } catch {
+            baselineCopyCount = 0;
+          }
+          const sendRes = await bridge.sendText(retry.instruction, targetHwnd);
+          if (sendRes?.ok) {
+            if (typeof sendRes.copyCountBeforeSubmit === 'number' && Number.isFinite(sendRes.copyCountBeforeSubmit)) {
+              baselineCopyCount = Math.max(baselineCopyCount, sendRes.copyCountBeforeSubmit);
+            }
+            stateMachine.advanceStage(
+              'waiting_reply',
+              `已自动打回补读缺失分片（${missingNames}），等待 ${retry.retryOutFile}`,
+            );
+            startAutoReadback({ turnNonce, targetHwnd, baselineCopyCount, folderFallback: true });
+            return;
+          }
+        }
+      } finally {
+        proofRetryInFlight = false;
+      }
+    }
+
+    pendingUnverifiedReply = {
+      turnNonce,
+      replyText: payload.replyText,
+      filename: payload.filename,
+      archivedPath: payload.archivedPath,
+      missingParts: verification.missingParts || [],
+      expectedCount: verification.expectedCount || 0,
+      matchedCount: verification.matchedCount || 0,
+      receivedAt: payload.receivedAt,
+      retryCount: folder.getExpectedProofs(turnNonce)?.retryCount ?? currentRetryCount,
+    };
+    const errMsg = `分片全读核验未通过（仅核验 ${verification.matchedCount}/${verification.expectedCount} 份，漏读：${missingNames}）。已拦截入库，请点「补读重试」或「仍采用此回复」。`;
+    stateMachine.updateFolderState({ lastError: errMsg });
+    stateMachine.advanceStage('error', errMsg, errMsg);
+    broadcastSse('mode_c_state', getFullState());
+  });
+
   folder.on('error', (err) => {
     stateMachine.updateFolderState({ lastError: err.error });
   });
@@ -533,7 +657,9 @@ export async function createModeCDaemon(overrides = {}) {
           return { ok: false, status: 400, error: msg, compiledPrompt: compiled.promptText, turnNonce: turn.turnNonce };
         }
       }
-      stateMachine.advanceStage('dispatching', '正在原子写入 to_gemini/turn_bundle.md');
+      pendingUnverifiedReply = null;
+      const pendingRelPath = `to_gemini/turn_${turn.turnNonce}_part01.md`;
+      stateMachine.advanceStage('dispatching', `正在分片写入 ${pendingRelPath}`);
       const activeSkillName = stateMachine.state.skill?.skillName || 'tavern-rp-writer';
       const written = folder.writeTurnBundle({
         turnNonce: turn.turnNonce,
@@ -542,6 +668,10 @@ export async function createModeCDaemon(overrides = {}) {
         skillName: activeSkillName,
         meta: { cardName: compiled.cardName, floorIndex: compiled.floorIndex },
       });
+      const bundleRelPath = written.bundleRelPath || pendingRelPath;
+      const writtenLabel = written.partCount > 1
+        ? `${written.partCount} 份分片 (${written.partFiles[0]}..)`
+        : bundleRelPath;
       stateMachine.updateFolderState({ lastExportedNonce: turn.turnNonce, lastError: null });
 
       // Automatically send the SHORT 1-line trigger into Gemini Desktop if WinBridge is available
@@ -568,7 +698,7 @@ export async function createModeCDaemon(overrides = {}) {
         } catch {
           baselineCopyCount = 0;
         }
-        stateMachine.advanceStage('dispatching', '已写入 turn_bundle.md，正在向 Gemini 桌面端发送短触发词');
+        stateMachine.advanceStage('dispatching', `已写入 ${writtenLabel}，正在向 Gemini 桌面端发送短触发词`);
         let sendRes = await bridge.sendText(written.instruction, targetHwnd);
         if (!sendRes.ok && /Invalid targetHwnd|not found/i.test(String(sendRes.error || ''))) {
           try {
@@ -600,10 +730,10 @@ export async function createModeCDaemon(overrides = {}) {
         autoSent
           ? autoSendError
             ? `已发送，但 ${autoSendError}`
-            : `已触发 @${activeSkillName} 读取 turn_bundle.md，等待 from_gemini/out_${turn.turnNonce}.md（或自动抓取）`
+            : `已触发 @${activeSkillName} 全读 ${writtenLabel}，等待 from_gemini/out_${turn.turnNonce}.md`
           : autoSendError
-            ? `未能自动发送到 Gemini 桌面端：${autoSendError}（已写入 turn_bundle.md）`
-            : `已写入 to_gemini/turn_bundle.md，请发送短触发词（等待 out_${turn.turnNonce}.md）`,
+            ? `未能自动发送到 Gemini 桌面端：${autoSendError}（已写入 ${writtenLabel}）`
+            : `已写入 ${writtenLabel}，请发送短触发词（等待 out_${turn.turnNonce}.md）`,
       );
       if (autoSent) {
         startAutoReadback({ turnNonce: turn.turnNonce, targetHwnd, baselineCopyCount, folderFallback: true });
@@ -619,6 +749,8 @@ export async function createModeCDaemon(overrides = {}) {
         fullBundlePrompt: compiled.promptText,
         folderInstruction: written.instruction,
         expectedOutFile: written.expectedOutFile,
+        partCount: written.partCount,
+        partFiles: written.partFiles,
         state: getFullState(),
       };
     }
@@ -877,6 +1009,8 @@ export async function createModeCDaemon(overrides = {}) {
       const body = await readJsonBody(req);
       stopAutoReadback();
       const out = stateMachine.cancelActiveTurn(body.reason || '用户手动取消');
+      pendingUnverifiedReply = null;
+      if (out.canceledNonce) folder.clearExpectedProofs(out.canceledNonce);
       if (stateMachine.state.transport === 'desktop_uia') {
         void bridge.stopGeneration(stateMachine.state.dock.targetHwnd);
       } else if (stateMachine.state.transport === 'web_ext') {
@@ -903,8 +1037,10 @@ export async function createModeCDaemon(overrides = {}) {
       const body = await readJsonBody(req);
       const reason = String(body.reason || 'manual_rotate');
       if (stateMachine.state.inFlightTurn && !stateMachine.isBusy()) {
-        stateMachine.cancelActiveTurn('换新对话自动复位旧异常回合');
+        const canceled = stateMachine.cancelActiveTurn('换新对话自动复位旧异常回合');
+        if (canceled.canceledNonce) folder.clearExpectedProofs(canceled.canceledNonce);
       }
+      pendingUnverifiedReply = null;
       const resume = tavern.buildRotateResumePrompt({ reason });
       stateMachine.createBackup(`pre-rotate-${reason}`);
       stateMachine.clearChatDirty({ rotated: true, initialTokens: resume.estimatedTokens });
@@ -1090,6 +1226,81 @@ export async function createModeCDaemon(overrides = {}) {
       return;
     }
 
+    if (method === 'POST' && pathname === '/api/mode-c/folder-proof/accept') {
+      if (!pendingUnverifiedReply) {
+        sendJson(req, res, 404, { ok: false, error: '当前没有待处理的未核验回复' });
+        return;
+      }
+      const pending = pendingUnverifiedReply;
+      pendingUnverifiedReply = null;
+      folder.clearExpectedProofs(pending.turnNonce);
+      const committed = commitReplyWithGuard({
+        replyText: pending.replyText,
+        turnNonce: pending.turnNonce,
+        source: 'desktop_folder_forced',
+        detail: `已人工强制采用未完整核验回复（${pending.matchedCount}/${pending.expectedCount} 分片）`,
+      });
+      sendJson(req, res, committed.status || 200, { ...committed, state: getFullState() });
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/mode-c/folder-proof/retry') {
+      if (!pendingUnverifiedReply) {
+        sendJson(req, res, 404, { ok: false, error: '当前没有可重试的未核验回合' });
+        return;
+      }
+      const pending = pendingUnverifiedReply;
+      const activeSkillName = stateMachine.state.skill?.skillName || 'tavern-rp-writer';
+      const retry = folder.buildRetryInstruction({
+        turnNonce: pending.turnNonce,
+        missingParts: pending.missingParts,
+        skillName: activeSkillName,
+      });
+      if (!retry) {
+        sendJson(req, res, 409, { ok: false, error: '本轮分片核验上下文已过期，请直接重新发送' });
+        return;
+      }
+      pendingUnverifiedReply = null;
+      stateMachine.updateFolderState({ lastError: null });
+      let autoSent = false;
+      let autoSendError = null;
+      let baselineCopyCount = 0;
+      let targetHwnd = stateMachine.state.dock.targetHwnd;
+      if (bridge.isExePresent()) {
+        try {
+          const preProbe = await bridge.probeUi(targetHwnd);
+          baselineCopyCount = Number(preProbe?.matchedCounts?.copy ?? 0);
+        } catch {
+          baselineCopyCount = 0;
+        }
+        const sendRes = await bridge.sendText(retry.instruction, targetHwnd);
+        autoSent = Boolean(sendRes?.ok);
+        if (!sendRes?.ok) {
+          autoSendError = sendRes?.error || '自动发送失败';
+        } else if (typeof sendRes.copyCountBeforeSubmit === 'number' && Number.isFinite(sendRes.copyCountBeforeSubmit)) {
+          baselineCopyCount = Math.max(baselineCopyCount, sendRes.copyCountBeforeSubmit);
+        }
+      }
+      stateMachine.advanceStage(
+        'waiting_reply',
+        autoSent
+          ? `已重发补读指令，等待 ${retry.retryOutFile}`
+          : `已生成补读指令，请手动发送至 Gemini 桌面端（等待 ${retry.retryOutFile}）`,
+      );
+      if (autoSent) {
+        startAutoReadback({ turnNonce: pending.turnNonce, targetHwnd, baselineCopyCount, folderFallback: true });
+      }
+      sendJson(req, res, 200, {
+        ok: true,
+        autoSent,
+        autoSendError,
+        retryOutFile: retry.retryOutFile,
+        instruction: retry.instruction,
+        state: getFullState(),
+      });
+      return;
+    }
+
     // --- MV3 Chrome/Edge Web Extension Relay ---
     if (method === 'GET' && pathname === '/api/ext/poll') {
       const waitMs = Math.min(20_000, Math.max(0, Number(parsedUrl.searchParams.get('waitMs') || 0)));
@@ -1179,7 +1390,7 @@ export async function createModeCDaemon(overrides = {}) {
 
     // --- Skill Presets & Export Center ---
     if (method === 'GET' && pathname === '/api/skill/presets') {
-      const { staticBlocks, cardSummary, presetName } = tavern.getStaticBlocksForSkill();
+      const { staticBlocks, presetName } = tavern.getStaticBlocksForSkill();
       sendJson(req, res, 200, {
         ok: true,
         builtinPresets: BUILTIN_WRITING_PRESETS,
@@ -1190,7 +1401,6 @@ export async function createModeCDaemon(overrides = {}) {
           charLength: b.content.length,
         })),
         activePresetName: presetName,
-        cardSummary,
         status: computeCurrentSkillStatus(),
       });
       return;
@@ -1203,7 +1413,7 @@ export async function createModeCDaemon(overrides = {}) {
 
     if (method === 'POST' && pathname === '/api/skill/export') {
       const body = await readJsonBody(req);
-      const { staticBlocks, cardSummary } = tavern.getStaticBlocksForSkill();
+      const { staticBlocks } = tavern.getStaticBlocksForSkill();
       const selectedPresetIds = Array.isArray(body.selectedPresetIds)
         ? body.selectedPresetIds.map(String)
         : stateMachine.state.skill.selectedPresetIds?.length
@@ -1226,7 +1436,6 @@ export async function createModeCDaemon(overrides = {}) {
         includeFolderProtocol,
         includeMvuContract,
         customNotes,
-        cardSummary,
       });
 
       stateMachine.updateSkillState({
@@ -1263,7 +1472,7 @@ export async function createModeCDaemon(overrides = {}) {
 
     if (method === 'POST' && pathname === '/api/skill/export-folder') {
       const body = await readJsonBody(req);
-      const { staticBlocks, cardSummary } = tavern.getStaticBlocksForSkill();
+      const { staticBlocks } = tavern.getStaticBlocksForSkill();
       const selectedPresetIds = Array.isArray(body.selectedPresetIds)
         ? body.selectedPresetIds.map(String)
         : stateMachine.state.skill.selectedPresetIds?.length
@@ -1286,7 +1495,6 @@ export async function createModeCDaemon(overrides = {}) {
         includeFolderProtocol,
         includeMvuContract,
         customNotes,
-        cardSummary,
       });
 
       const outBase = config.generatedSkillsDir || GENERATED_SKILLS_DIR;
@@ -1318,7 +1526,6 @@ export async function createModeCDaemon(overrides = {}) {
               includeFolderProtocol,
               includeMvuContract,
               customNotes,
-              cardSummary,
             });
       fs.writeFileSync(singleMdPath, singleContent, 'utf8');
       fs.writeFileSync(zipPath, pkg.zipBuffer);
@@ -1372,7 +1579,7 @@ export async function createModeCDaemon(overrides = {}) {
 
     if (method === 'POST' && pathname === '/api/skill/export-single') {
       const body = await readJsonBody(req);
-      const { staticBlocks, cardSummary } = tavern.getStaticBlocksForSkill();
+      const { staticBlocks } = tavern.getStaticBlocksForSkill();
       const selectedPresetIds = Array.isArray(body.selectedPresetIds)
         ? body.selectedPresetIds.map(String)
         : stateMachine.state.skill.selectedPresetIds?.length
@@ -1395,7 +1602,6 @@ export async function createModeCDaemon(overrides = {}) {
         includeFolderProtocol,
         includeMvuContract,
         customNotes,
-        cardSummary,
       });
       const skillHash = computeSkillHash({
         selectedPresetIds,

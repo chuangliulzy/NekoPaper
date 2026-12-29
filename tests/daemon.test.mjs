@@ -5,7 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { detectCloudSyncPath, resolveIsolatedDataDir, TAVERN_IN_AGY_ROOT } from '../src/daemon/config.mjs';
 import { ModeCStateMachine } from '../src/daemon/state-machine.mjs';
-import { FolderChannel, parseReplyEnvelope } from '../src/daemon/folder-channel.mjs';
+import { FolderChannel, parseReplyEnvelope, splitContentIntoParts } from '../src/daemon/folder-channel.mjs';
 import { createModeCDaemon, injectModeCIntoHtml } from '../src/daemon/server.mjs';
 import {
   isRegularBrowserWindowTitle,
@@ -121,7 +121,7 @@ test('folder-channel to_gemini/from_gemini atomic roundtrip and cloud rejection'
   const mountDir = path.join(root, 'mounted-share');
   fs.mkdirSync(dataDir, { recursive: true });
   try {
-    const fc = new FolderChannel({ canonicalDataDir: dataDir, pollIntervalMs: 60_000 });
+    const fc = new FolderChannel({ canonicalDataDir: dataDir, pollIntervalMs: 60_000, settleMs: 180 });
 
     // Reject cloud sync paths
     const badCloud = fc.configure({ enabled: true, path: 'C:\\Users\\Test\\OneDrive\\TavernShare' });
@@ -135,6 +135,8 @@ test('folder-channel to_gemini/from_gemini atomic roundtrip and cloud rejection'
     // Valid isolated folder
     const okCfg = fc.configure({ enabled: true, path: mountDir });
     assert.equal(okCfg.ok, true);
+    assert.equal(okCfg.dirs.archive, path.join(dataDir, 'relay-archive'));
+    assert.equal(fs.existsSync(path.join(mountDir, 'archive')), false);
 
     const written = fc.writeTurnBundle({
       turnNonce: 'tn_roundtrip_01',
@@ -142,34 +144,106 @@ test('folder-channel to_gemini/from_gemini atomic roundtrip and cloud rejection'
       promptText: '你走进了雨夜中的旧书店。',
       meta: { cardName: '林晚', floorIndex: 0 },
     });
+    assert.equal(written.bundleRelPath, 'to_gemini/turn_tn_roundtrip_01_part01.md');
+    assert.equal(written.partCount, 1);
+    assert.equal(written.readProofTokens.length, 1);
+    assert.match(written.readProofTokens[0], /^[A-HJ-NP-Z2-9]{4}$/);
+    assert.ok(written.instruction.includes('to_gemini/turn_tn_roundtrip_01_part01.md'));
+    assert.ok(written.instruction.includes('parts_read'));
     assert.equal(fs.existsSync(written.bundlePath), true);
     const bundleContent = fs.readFileSync(written.bundlePath, 'utf8');
     assert.ok(bundleContent.includes('turn_nonce: "tn_roundtrip_01"'));
+    assert.ok(bundleContent.includes(`核验码：${written.readProofTokens[0]}`));
+
+    // Writing a second turn creates distinct immutable part files and rotates the first out of to_gemini/
+    const written2 = fc.writeTurnBundle({
+      turnNonce: 'tn_roundtrip_02',
+      mode: 'rp',
+      promptText: '书店灯光微暗。',
+      meta: { cardName: '林晚', floorIndex: 1 },
+    });
+    assert.equal(written2.bundleRelPath, 'to_gemini/turn_tn_roundtrip_02_part01.md');
+    assert.equal(fs.existsSync(written2.bundlePath), true);
+    assert.equal(fs.existsSync(written.bundlePath), false);
+    assert.equal(fs.existsSync(path.join(dataDir, 'relay-archive', 'turn_tn_roundtrip_01_part01.md')), true);
+    assert.equal(fs.existsSync(path.join(mountDir, 'archive')), false);
+
+    // Multi-part sharding test with small byte/line caps + rotation of ALL previous parts
+    const fcSharded = new FolderChannel({
+      canonicalDataDir: dataDir,
+      pollIntervalMs: 60_000,
+      settleMs: 10,
+      maxPartBytes: 1200,
+      maxPartLines: 25,
+    });
+    fcSharded.configure({ enabled: true, path: mountDir });
+    const longPrompt = Array.from({ length: 12 }, (_, i) => `## 段落 ${i + 1}\n` + '这是一段用来触发自动无截断分片的中文正文内容。\n'.repeat(4)).join('\n');
+    const sharded = fcSharded.writeTurnBundle({
+      turnNonce: 'tn_shard_01',
+      mode: 'rp',
+      promptText: longPrompt,
+      meta: { cardName: '林晚', floorIndex: 2 },
+    });
+    assert.ok(sharded.partCount >= 3, `Expected >= 3 shards, got ${sharded.partCount}`);
+    assert.equal(sharded.readProofTokens.length, sharded.partCount);
+    assert.equal(fs.existsSync(written2.bundlePath), false);
+    for (let i = 0; i < sharded.partCount; i++) {
+      const partText = fs.readFileSync(sharded.partPaths[i], 'utf8');
+      assert.ok(partText.includes(`核验码：${sharded.readProofTokens[i]}`));
+      assert.ok(partText.includes(`part: "${i + 1}/${sharded.partCount}"`));
+    }
+    const splitTest = splitContentIntoParts('line\n'.repeat(10), { maxBytes: 1024, maxLines: 100 });
+    assert.equal(splitTest.length, 1);
 
     const received = [];
     fc.on('reply', (payload) => received.push(payload));
 
-    // Write immutable reply file in from_gemini/
+    // Write-stability check: file appended during settle window must NOT be archived early
     const outFile = path.join(mountDir, 'from_gemini', 'out_tn_roundtrip_01.md');
     fs.writeFileSync(
       outFile,
-      '---\nturn_nonce: "tn_roundtrip_01"\n---\n门上的铜铃轻轻晃动了一声。\n',
+      `---\nturn_nonce: "tn_roundtrip_01"\nparts_read: "${written.readProofTokens[0]}"\n---\n门上的`,
       'utf8',
     );
+    const scanPromise = fc.scanNow();
+    await new Promise((r) => setTimeout(r, 60));
+    fs.appendFileSync(outFile, '铜铃轻轻晃动了一声。\n', 'utf8');
+    const earlyFound = await scanPromise;
+    assert.equal(earlyFound.length, 0);
+    assert.equal(fs.existsSync(outFile), true);
+
+    // Wait past settle window; subsequent scan reads the full content and archives outside mountDir
+    await new Promise((r) => setTimeout(r, 240));
     const found = await fc.scanNow();
     assert.equal(found.length, 1);
     assert.equal(received.length, 1);
     assert.equal(received[0].turnNonce, 'tn_roundtrip_01');
-    assert.ok(received[0].replyText.includes('铜铃'));
+    assert.equal(received[0].verification.verified, true);
+    assert.ok(received[0].replyText.includes('门上的铜铃轻轻晃动了一声'));
 
-    // Zero deletes: original moved into archive/
+    // Zero deletes: original moved into private canonicalDataDir/relay-archive/
     assert.equal(fs.existsSync(outFile), false);
     assert.equal(fs.existsSync(received[0].archivedPath), true);
+    assert.equal(path.dirname(received[0].archivedPath), path.join(dataDir, 'relay-archive'));
 
-    // JSON envelope parsing check
-    const env = parseReplyEnvelope('out_tn_json_2.json', JSON.stringify({ turn_nonce: 'tn_json_2', reply: '你好' }));
+    // Envelope parsing check: JSON, retry suffix _r1, and YAML list parts_read
+    const env = parseReplyEnvelope(
+      'out_tn_json_2.json',
+      JSON.stringify({ turn_nonce: 'tn_json_2', parts_read: ['AB12', 'CD34'], reply: '你好' }),
+    );
     assert.equal(env.turnNonce, 'tn_json_2');
+    assert.deepEqual(env.partsRead, ['AB12', 'CD34']);
     assert.equal(env.replyText, '你好');
+
+    const retryEnv = parseReplyEnvelope(
+      'out_tn_retry_99_r1.md',
+      '---\nturn_nonce: "tn_retry_99_r1"\nparts_read:\n  - K7M2\n  - P9Q4\n---\n重试回复',
+    );
+    assert.equal(retryEnv.turnNonce, 'tn_retry_99');
+    assert.equal(retryEnv.retryAttempt, 1);
+    assert.deepEqual(retryEnv.partsRead, ['K7M2', 'P9Q4']);
+    assert.equal(retryEnv.replyText, '重试回复');
+    fcSharded.stop();
   } finally {
     cleanup(root);
   }
@@ -641,7 +715,15 @@ test('V2 parity: full bootstrap shape, CRUD actions, flat Skill folder/single ex
     })).json();
     assert.equal(padRes.structuredContent.ok, true);
 
-    // 5. Flat Skill folder export & single SKILL.md export
+    // 5. Flat Skill folder export & single SKILL.md export (must never leak active card info)
+    const skillPresetsJson = await (await fetch(`${base}/api/skill/presets`, { headers: authHeaders })).json();
+    assert.equal(JSON.stringify(skillPresetsJson).includes('测试角色'), false);
+    assert.equal(skillPresetsJson.cardSummary, undefined);
+
+    const skillStatusJson = await (await fetch(`${base}/api/skill/status`, { headers: authHeaders })).json();
+    assert.equal(JSON.stringify(skillStatusJson).includes('测试角色'), false);
+    assert.equal(skillStatusJson.cardSummary, undefined);
+
     const folderExp = await (await fetch(`${base}/api/skill/export-folder`, {
       method: 'POST',
       headers: authHeaders,
@@ -649,7 +731,16 @@ test('V2 parity: full bootstrap shape, CRUD actions, flat Skill folder/single ex
     })).json();
     assert.equal(folderExp.ok, true);
     assert.equal(fs.existsSync(path.join(folderExp.folderPath, 'SKILL.md')), true);
+    assert.equal(fs.existsSync(path.join(folderExp.folderPath, 'references', 'card-summary.md')), false);
+    assert.equal(folderExp.fileList.includes('references/card-summary.md'), false);
+    const exportedSkillMd = fs.readFileSync(path.join(folderExp.folderPath, 'SKILL.md'), 'utf8');
+    assert.equal(exportedSkillMd.includes('测试角色'), false);
+    assert.equal(exportedSkillMd.includes('card-summary.md'), false);
+    assert.equal(exportedSkillMd.includes('当前剧目 / 角色摘要'), false);
     assert.equal(fs.existsSync(folderExp.singleMdPath), true);
+    const exportedSingleFile = fs.readFileSync(folderExp.singleMdPath, 'utf8');
+    assert.equal(exportedSingleFile.includes('测试角色'), false);
+    assert.equal(exportedSingleFile.includes('当前剧目与角色摘要'), false);
     assert.equal(fs.existsSync(folderExp.zipPath), true);
     // Must be flat 1-level references/ only (no references/presets/)
     assert.equal(fs.existsSync(path.join(folderExp.folderPath, 'references', 'presets')), false);
@@ -665,6 +756,16 @@ test('V2 parity: full bootstrap shape, CRUD actions, flat Skill folder/single ex
     assert.ok(singleText.startsWith('---\nname: tavern-rp-writer\n'));
     assert.equal(singleText.includes('\r'), false);
     assert.equal(singleText.includes('<!-- skill-hash'), false);
+    assert.equal(singleText.includes('测试角色'), false);
+    assert.equal(singleText.includes('当前剧目与角色摘要'), false);
+
+    const expJson = await (await fetch(`${base}/api/skill/export?format=json`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ skillName: 'tavern-rp-writer' }),
+    })).json();
+    assert.equal(expJson.ok, true);
+    assert.equal(expJson.fileList.includes('references/card-summary.md'), false);
 
     // open-folder security check: rejects path traversal outside generated-skills/
     const badOpen = await fetch(`${base}/api/skill/open-folder`, {
@@ -1227,6 +1328,163 @@ test('auto-readback respects post-reload copyCountBeforeSubmit, skips old short 
     currentProbeCopyCount = 6;
     await new Promise((r) => setTimeout(r, 9500));
     assert.equal(readReplyCalls, 1);
+  } finally {
+    await daemon.stop();
+    cleanup(root);
+  }
+});
+
+test('desktop_folder enforces sharded parts_read proof verification, auto-retries missing parts once, and exposes manual accept/retry endpoints', async () => {
+  const root = makeTempDir('tavern-proof-test-');
+  const dataDir = path.join(root, 'data');
+  const relayDir = path.join(root, 'relay');
+  fs.mkdirSync(path.join(relayDir, 'to_gemini'), { recursive: true });
+  fs.mkdirSync(path.join(relayDir, 'from_gemini'), { recursive: true });
+
+  const daemon = await createModeCDaemon({
+    dataDir,
+    port: 0,
+    token: 'proof-gate-token',
+    winBridgeExePath: path.join(root, 'missing-bridge.exe'),
+  });
+  const started = await daemon.start();
+  const base = started.url;
+  const authHeaders = {
+    Authorization: 'Bearer proof-gate-token',
+    'Content-Type': 'application/json',
+  };
+
+  try {
+    daemon.folder.maxPartBytes = 1200;
+    daemon.folder.maxPartLines = 25;
+    daemon.folder.settleMs = 0;
+    daemon.folder.configure({ enabled: true, path: relayDir });
+    daemon.stateMachine.updateFolderState({ enabled: true, path: relayDir, lastError: null, cloudWarning: null });
+    daemon.stateMachine.setTransport('desktop_folder');
+    daemon.stateMachine.updateDock({ targetHwnd: 654321 });
+
+    const sentInstructions = [];
+    let fakeBridgePresent = true;
+    daemon.bridge.isExePresent = () => fakeBridgePresent;
+    daemon.bridge.probeUi = async () => ({ ok: true, copyFound: false, stopFound: false, matchedCounts: { copy: 0 } });
+    daemon.bridge.sendText = async (text) => {
+      sentInstructions.push(text);
+      return { ok: true, copyCountBeforeSubmit: 0, skillChipTriggered: true };
+    };
+
+    // Case 1: Missing part 2 proof -> rejected, archived, auto-retried once with _r1.md, then verified commit succeeds
+    const send1 = await daemon.dispatchSend({
+      text: '第 1 轮测试：缺片拦截并自动打回补读',
+      mode: 'rp',
+      trigger: 'send',
+      transport: 'desktop_folder',
+    });
+    assert.equal(send1.ok, true);
+    assert.ok(send1.partCount >= 2);
+    const nonce1 = send1.turnNonce;
+    const expected1 = daemon.folder.getExpectedProofs(nonce1);
+    assert.ok(expected1);
+    assert.equal(sentInstructions.length, 1);
+
+    const partialTokens = expected1.tokens.filter((_, i) => i !== 1);
+    const badOut1 = path.join(relayDir, 'from_gemini', `out_${nonce1}.md`);
+    fs.writeFileSync(
+      badOut1,
+      `---\nturn_nonce: "${nonce1}"\nparts_read: "${partialTokens.join('-')}"\n---\n缺少分片二的草稿回复。\n`,
+      'utf8',
+    );
+    await daemon.folder.scanNow();
+    await new Promise((r) => setTimeout(r, 80));
+
+    assert.equal(daemon.stateMachine.hasCommittedNonce(nonce1), false);
+    assert.equal(fs.existsSync(path.join(dataDir, 'relay-archive', `rejected_out_${nonce1}.md`)), true);
+    assert.equal(sentInstructions.length, 2, 'Should auto-send exactly 1 corrective retry');
+    assert.ok(sentInstructions[1].includes(`turn_${nonce1}_part02.md`));
+    assert.ok(sentInstructions[1].includes(`out_${nonce1}_r1.md`));
+
+    // Retry reply with ALL proofs commits cleanly
+    const goodOut1 = path.join(relayDir, 'from_gemini', `out_${nonce1}_r1.md`);
+    fs.writeFileSync(
+      goodOut1,
+      `---\nturn_nonce: "${nonce1}"\nparts_read: "${expected1.tokens.join('-')}"\n---\n补读全部通过的完整回复。\n`,
+      'utf8',
+    );
+    await daemon.folder.scanNow();
+    assert.equal(daemon.stateMachine.hasCommittedNonce(nonce1), true);
+    const fullAfter1 = daemon.getFullState();
+    assert.equal(fullAfter1.pendingUnverifiedReply, null);
+    assert.equal(fullAfter1.folder.lastVerifiedParts.matched, send1.partCount);
+    assert.equal(fullAfter1.folder.lastVerifiedParts.expected, send1.partCount);
+
+    // Case 2: Both initial and _r1 fail -> NO 2nd auto-retry; surfaces pendingUnverifiedReply; manual accept commits
+    const send2 = await daemon.dispatchSend({
+      text: '第 2 轮测试：超过重试上限转人工确认',
+      mode: 'rp',
+      trigger: 'send',
+      transport: 'desktop_folder',
+    });
+    const nonce2 = send2.turnNonce;
+    const countBefore2 = sentInstructions.length;
+    fs.writeFileSync(
+      path.join(relayDir, 'from_gemini', `out_${nonce2}.md`),
+      `---\nturn_nonce: "${nonce2}"\nparts_read: "ZZZZ"\n---\n初次漏读。\n`,
+      'utf8',
+    );
+    await daemon.folder.scanNow();
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(sentInstructions.length, countBefore2 + 1);
+
+    fs.writeFileSync(
+      path.join(relayDir, 'from_gemini', `out_${nonce2}_r1.md`),
+      `---\nturn_nonce: "${nonce2}"\nparts_read: "YYYY"\n---\n重试依然漏读但用户选择仍采用。\n`,
+      'utf8',
+    );
+    await daemon.folder.scanNow();
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(sentInstructions.length, countBefore2 + 1, 'Must NOT auto-retry more than once');
+
+    const fullPending2 = daemon.getFullState();
+    assert.equal(fullPending2.pipeline.stage, 'error');
+    assert.ok(fullPending2.pendingUnverifiedReply);
+    assert.equal(fullPending2.pendingUnverifiedReply.turnNonce, nonce2);
+    assert.equal(daemon.stateMachine.hasCommittedNonce(nonce2), false);
+
+    const acceptRes = await (await fetch(`${base}/api/mode-c/folder-proof/accept`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: '{}',
+    })).json();
+    assert.equal(acceptRes.ok, true);
+    assert.equal(daemon.stateMachine.hasCommittedNonce(nonce2), true);
+    assert.equal(acceptRes.state.pendingUnverifiedReply, null);
+
+    // Case 3: Manual retry endpoint when bridge is unavailable
+    fakeBridgePresent = false;
+    const send3 = await daemon.dispatchSend({
+      text: '第 3 轮测试：无桥接转人工补读重试接口',
+      mode: 'rp',
+      trigger: 'send',
+      transport: 'desktop_folder',
+    });
+    const nonce3 = send3.turnNonce;
+    fs.writeFileSync(
+      path.join(relayDir, 'from_gemini', `out_${nonce3}.md`),
+      `---\nturn_nonce: "${nonce3}"\nparts_read: "BAD1"\n---\n缺码回复。\n`,
+      'utf8',
+    );
+    await daemon.folder.scanNow();
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(daemon.getFullState().pendingUnverifiedReply.turnNonce, nonce3);
+
+    const retryRes = await (await fetch(`${base}/api/mode-c/folder-proof/retry`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: '{}',
+    })).json();
+    assert.equal(retryRes.ok, true);
+    assert.equal(retryRes.retryOutFile, `from_gemini/out_${nonce3}_r1.md`);
+    assert.equal(retryRes.state.pendingUnverifiedReply, null);
+    assert.equal(retryRes.state.pipeline.stage, 'waiting_reply');
   } finally {
     await daemon.stop();
     cleanup(root);

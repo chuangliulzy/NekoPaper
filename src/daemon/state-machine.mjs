@@ -155,6 +155,7 @@ export class ModeCStateMachine extends EventEmitter {
         path: '',
         lastExportedNonce: null,
         lastImportedNonce: null,
+        lastVerifiedParts: null,
         lastError: null,
         cloudWarning: null,
       },
@@ -616,7 +617,7 @@ export class ModeCStateMachine extends EventEmitter {
     };
   }
 
-  markCommitted(nonce, { mode, receipt = null, addedTokens = 0 } = {}) {
+  markCommitted(nonce, { mode, receipt = null, addedTokens = 0, detail = null } = {}) {
     if (nonce && !this.state.committedNonces.includes(nonce)) {
       this.state.committedNonces.push(nonce);
       if (this.state.committedNonces.length > MAX_COMMITTED_NONCES) {
@@ -638,7 +639,7 @@ export class ModeCStateMachine extends EventEmitter {
       turnNonce: nonce || this.state.pipeline.turnNonce,
       mode: mode || this.state.pipeline.mode,
       updatedAt: Date.now(),
-      detail: mode === 'ooc' ? 'OOC 场外回复已收到（未写入 RP 楼层）' : `回合已安全入库 (${nonce || 'manual'})`,
+      detail: detail || (mode === 'ooc' ? 'OOC 场外回复已收到（未写入 RP 楼层）' : `回合已安全入库 (${nonce || 'manual'})`),
       error: null,
     };
     this._persistWal();

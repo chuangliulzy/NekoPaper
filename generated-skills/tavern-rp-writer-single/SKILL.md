@@ -11,7 +11,7 @@ description: 用于沉浸式中文互动小说、角色扮演与酒馆风格创�
 
 - **Gemini Web 浏览器版 / 纯聊天 Mode C（默认）**：完全在聊天窗口中运行，**无需也不支持挂载本地文件夹**；请直接输出完整回复供 Companion 同步。
 - **Gemini Desktop App（Windows / macOS）**：**仅桌面端**支持 `Task` → `Connected folders` 可选目录挂载。
-- **当前模式**：已包含桌面端可选目录协议（仅在 Gemini Desktop App 开启 `Connected folders` 且指向 `to_gemini/turn_bundle.md` 时启用）。
+- **当前模式**：已包含桌面端可选目录协议（仅在 Gemini Desktop App 开启 `Connected folders` 且指向 `to_gemini/turn_<turn_nonce>_part01.md` 等分片时启用）。
 
 ## 核心写作预设守则（完整细则）
 
@@ -119,35 +119,39 @@ description: 用于沉浸式中文互动小说、角色扮演与酒馆风格创�
 > **平台说明（重要）**：本协议**仅限 Gemini Desktop App（Windows / macOS）** 的 `Task` 模式 + `Connected folders`（已连接文件夹）能力下生效。
 > 若你当前位于 **Gemini Web 浏览器版** 或 **纯聊天 Mode C 模式**，请忽略本目录读写流程，直接在聊天窗口中按《酒馆输出结构契约》完整输出本轮内容即可（Web/纯聊天模式不支持也不需要挂载本地文件夹）。
 
-## 目录结构（只读输入 + 只增输出）
+## 目录结构（无截断分片输入 + 只增输出）
 
 ```text
 <已挂载的投影目录>/
 ├─ to_gemini/
-│  └─ turn_bundle.md          # 本地守护进程原子写入的本轮唯一输入包（含 turn_nonce）
-├─ from_gemini/
-│  └─ out_<turn_nonce>.md     # Gemini 一次性写入的本轮不可变输出文件
-└─ archive/                   # 由本地守护进程维护，模型无需访问或修改
+│  ├─ turn_<turn_nonce>_part01.md   # 本轮分片 1（≤ 28 KB，含 turn_nonce 与 part_files 清单）
+│  ├─ turn_<turn_nonce>_part02.md   # 本轮分片 2（按需自动切分，每份末尾含 4 位核验码）
+│  └─ turn_<turn_nonce>_partNN.md
+└─ from_gemini/
+   └─ out_<turn_nonce>.md           # Gemini 一次性写入的本轮不可变输出文件（打回重试时写 _r1.md）
+（历史归档由本地守护进程私下存放在挂载目录外，模型无需访问或修改）
 ```
 
 ## 单轮协作流程（4 步）
 
-1. **读取输入包**：只读取 `to_gemini/turn_bundle.md`，从顶部 YAML frontmatter 中确认本轮的 `turn_nonce`（例如 `20261226-ab12cd34`）。
-2. **完整创作**：依据本 Skill 的写作预设与 `turn_bundle.md` 中的角色、世界观、近期楼层与本轮玩家行动进行创作。
-3. **一次写入不可变输出**：将本轮完整内容写入 `from_gemini/out_<turn_nonce>.md`，开头附带 minimal frontmatter：
+1. **全分片完整读取**：每轮**必须按顺序完整读取全部 `part01.md` 至 `partNN.md`**（每份 ≤ 28 KB，单次读取不会截断，可直接并行打开）。**严禁跳读中间分片，严禁使用 `grep`/`findstr`/`tail`/`head` 或脚本抽取核验码**。
+2. **完整创作并收集核验码**：依据本 Skill 的写作预设与全部输入分片中的角色、预设、世界书、近期楼层与本轮玩家行动进行创作，同时收集每份分片最末尾的 **4 位一次性核验码**。
+3. **带核验码一次写入不可变输出**：将本轮完整内容写入 `from_gemini/out_<turn_nonce>.md`，开头附带 minimal frontmatter：
    ```markdown
    ---
-   turn_nonce: <原样回写 turn_bundle.md 中的 turn_nonce>
+   turn_nonce: "<原样回写输入包中的 turn_nonce>"
+   parts_read: "<按分片顺序用 - 连接全部 4 位核验码，如 K7M2-P9Q4-W3X8>"
    ---
 
    （此处放置完整正文及 <wave_options> / <memory_summary> / 可选 <update>）
    ```
+   > 守护进程会对 `parts_read` 进行硬核验：漏片或填错将被拒绝入库，并触发补读重试（此时请补读缺失分片并写入新文件 `from_gemini/out_<turn_nonce>_r1.md`）。
 4. **单行短回执**：文件写入成功后，在 Gemini 聊天框仅回复一行简短回执，例如：
-   `已写入 from_gemini/out_<turn_nonce>.md`
+   `已写入 out_<turn_nonce>.md`
    （避免在聊天框重复粘贴长篇正文，便于 Companion 侧边栏安静接管阅读体验。）
 
 ## 文件安全与整洁约定
-- 每次只创建与当前 `turn_nonce` 对应的**新文件** `from_gemini/out_<turn_nonce>.md`。
-- 保持 `to_gemini/`、`archive/` 与过往的 `from_gemini/out_*.md` 维持原样，无需修改、移动或删除任何其他文件。
-- 若发现 `turn_bundle.md` 缺失或 `turn_nonce` 与用户口令不一致，请先停下并在聊天框简短提示用户刷新本轮输入包。
+- 每次只创建与当前 `turn_nonce` 对应的**新文件** `from_gemini/out_<turn_nonce>.md`（或补读重试文件 `out_<turn_nonce>_r1.md`）。
+- 保持 `to_gemini/` 与过往的 `from_gemini/out_*.md` 维持原样，无需修改、移动或删除任何其他文件。
+- 若发现本轮输入分片缺失或 `turn_nonce` 与用户口令不一致，请先停下并在聊天框简短提示用户刷新本轮输入包。
 </desktop_folder_protocol>

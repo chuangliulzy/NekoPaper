@@ -154,7 +154,13 @@ test('buildSingleSkillMd produces valid self-contained single-file SKILL.md matc
   assert.match(single, /<wave_options>/);
   assert.match(single, /<memory_summary>/);
   assert.match(single, /<update>/);
-  assert.match(single, /苏青禾/);
+  assert.equal(single.includes('苏青禾'), false, 'single SKILL.md must never include personal card summary');
+  assert.equal(single.includes('当前剧目与角色摘要'), false);
+  assert.equal(pkg.files.some((f) => f.path === 'references/card-summary.md'), false, 'must never emit references/card-summary.md');
+  const rootSkillMd = pkg.files.find((f) => f.path === 'SKILL.md').content;
+  assert.equal(rootSkillMd.includes('苏青禾'), false);
+  assert.equal(rootSkillMd.includes('card-summary.md'), false);
+  assert.equal(rootSkillMd.includes('当前剧目'), false);
   assert.match(single, /保持安静舒缓的叙事步调/);
   assert.ok(single.length <= GEMINI_SKILL_LIMITS.maxSkillMdChars);
 });
@@ -173,10 +179,18 @@ test('buildSkillPackage desktop-optional variant includes flat folder protocol a
 
   const folderRef = pkg.files.find((f) => f.path === 'references/folder-protocol.md');
   assert.ok(folderRef, 'Desktop variant must include references/folder-protocol.md');
-  assert.match(folderRef.content, /to_gemini\/turn_bundle\.md/);
+  assert.match(folderRef.content, /turn_<turn_nonce>_part01\.md/);
   assert.match(folderRef.content, /from_gemini\/out_<turn_nonce>\.md/);
+  assert.match(folderRef.content, /parts_read/);
   assert.match(folderRef.content, /turn_nonce/);
   assert.match(folderRef.content, /仅限 Gemini Desktop App/);
+  assert.match(skillMd.content, /to_gemini\/turn_<turn_nonce>_part01\.md/);
+  assert.match(skillMd.content, /parts_read/);
+  assert.match(skillMd.content, /grep\/findstr/);
+  assert.match(folderRef.content, /全分片完整读取/);
+  assert.match(folderRef.content, /严禁跳读/);
+  assert.match(pkg.singleSkillMd, /全分片完整读取/);
+  assert.match(pkg.singleSkillMd, /parts_read/);
 
   const outputRef = pkg.files.find((f) => f.path === 'references/output-contract.md');
   assert.ok(outputRef);
@@ -198,11 +212,14 @@ test('ZIP archive roundtrip preserves UTF-8 filenames/content and sets UTF-8 fla
     pkg.files.map((f) => f.path),
   );
 
+  assert.equal(entries.some((e) => e.path === 'references/card-summary.md'), false);
+
   for (const entry of entries) {
     assert.equal(entry.flags & 0x0800, 0x0800, `UTF-8 flag missing for ${entry.path}`);
     const extracted = readZipEntry(pkg.zipBuffer, entry.path).toString('utf8');
     const original = pkg.files.find((f) => f.path === entry.path).content;
     assert.equal(extracted, original, `Roundtrip content mismatch for ${entry.path}`);
+    assert.equal(extracted.includes('林晚照'), false, `Personal card summary leaked into ${entry.path}`);
   }
 });
 

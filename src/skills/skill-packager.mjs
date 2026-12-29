@@ -323,7 +323,6 @@ function renderSkillMd({
   includeMvuContract,
   keptBlocks,
   customNotes,
-  cardSummary,
   referenceFiles,
 }) {
   const writingPresets = presets.filter(
@@ -346,7 +345,7 @@ function renderSkillMd({
 
   if (includeFolderProtocol && folderPreset) {
     lines.push(
-      '- **当前技能包已开启桌面端可选目录协议**：当且仅当用户通过 Gemini 桌面端 `Connected folders` 发起且本轮消息指向 `to_gemini/turn_bundle.md` 时，执行桌面端单向读写协议；否则仍按纯聊天 Mode C 直接回复。',
+      '- **当前技能包已开启桌面端可选目录协议**：当且仅当用户通过 Gemini 桌面端 `Connected folders` 发起且本轮消息指向 `to_gemini/turn_<turn_nonce>_part01.md`（或全部分片 `part01..partNN.md`）时，执行桌面端全分片核验与单向读写协议；否则仍按纯聊天 Mode C 直接回复。',
     );
   } else {
     lines.push(
@@ -390,14 +389,7 @@ function renderSkillMd({
   }
   lines.push('');
 
-  if (cardSummary) {
-    lines.push('## 4. 当前剧目 / 角色摘要');
-    lines.push('');
-    lines.push(stripHtmlComments(cardSummary));
-    lines.push('');
-  }
-
-  const nextSec = cardSummary ? 5 : 4;
+  const nextSec = 4;
   if (includeFolderProtocol && folderPreset) {
     lines.push(`## ${nextSec}. 桌面端可选挂载目录协议（Desktop-Only Opt-in）`);
     lines.push('');
@@ -439,7 +431,7 @@ function renderSkillMd({
 /**
  * Build a SINGLE completely self-contained SKILL.md string containing the clean YAML
  * frontmatter, core summaries, AND full expanded writing presets, output contract,
- * optional Desktop folder protocol, card summary, static blocks, and custom notes.
+ * optional Desktop folder protocol, static blocks, and custom notes.
  * Guaranteed 1-file upload fallback for Gemini Desktop / Web `Upload skill`.
  *
  * @param {{
@@ -449,8 +441,7 @@ function renderSkillMd({
  *   staticBlocks?: Array<Record<string, unknown> | string>,
  *   includeFolderProtocol?: boolean,
  *   includeMvuContract?: boolean,
- *   customNotes?: string,
- *   cardSummary?: string
+ *   customNotes?: string
  * }} [options]
  * @returns {string}
  */
@@ -464,7 +455,6 @@ export function buildSingleSkillMd(options = {}) {
   });
   const includeFolderProtocol = presets.some((p) => p.id === 'folder-protocol-desktop');
   const customNotes = stripHtmlComments(normalizeLf(options.customNotes ?? '').trim());
-  const cardSummary = stripHtmlComments(normalizeLf(options.cardSummary ?? '').trim());
   const { keptBlocks } = sanitizeStaticBlocks(options.staticBlocks);
 
   const writingPresets = presets.filter(
@@ -484,7 +474,7 @@ export function buildSingleSkillMd(options = {}) {
     '- **Gemini Web 浏览器版 / 纯聊天 Mode C（默认）**：完全在聊天窗口中运行，**无需也不支持挂载本地文件夹**；请直接输出完整回复供 Companion 同步。',
     '- **Gemini Desktop App（Windows / macOS）**：**仅桌面端**支持 `Task` → `Connected folders` 可选目录挂载。',
     includeFolderProtocol && folderPreset
-      ? '- **当前模式**：已包含桌面端可选目录协议（仅在 Gemini Desktop App 开启 `Connected folders` 且指向 `to_gemini/turn_bundle.md` 时启用）。'
+      ? '- **当前模式**：已包含桌面端可选目录协议（仅在 Gemini Desktop App 开启 `Connected folders` 且指向 `to_gemini/turn_<turn_nonce>_part01.md` 等分片时启用）。'
       : '- **当前模式**：纯聊天 Mode C（零目录挂载、零文件读写依赖）。',
     '',
   ];
@@ -514,13 +504,6 @@ export function buildSingleSkillMd(options = {}) {
     lines.push('直接输出完整、自然的互动小说正文；如本轮提示词指定了额外结构标签，以本轮提示词要求为准。');
   }
   lines.push('');
-
-  if (cardSummary) {
-    lines.push('## 当前剧目与角色摘要');
-    lines.push('');
-    lines.push(cardSummary);
-    lines.push('');
-  }
 
   if (includeFolderProtocol && folderPreset) {
     lines.push('## 桌面端可选挂载目录协议');
@@ -579,7 +562,7 @@ function renderUsageGuide({ includeFolderProtocol, skillName, skillHash }) {
 
 ## 更新与重新上传提示
 
-- 每当你修改写作预设勾选、角色卡摘要、自定义补充说明或切换目录协议开关时，技能包的内容哈希会随之变化。
+- 每当你修改写作预设勾选、自定义补充说明或切换目录协议开关时，技能包的内容哈希会随之变化。
 - Companion 侧边栏会提示哈希不一致；此时重新导出文件夹或单文件 \`SKILL.md\` 并上传覆盖即可。
 - 涉及 \`{{getvar}}\`、\`<% ... %>\` EJS 或 \`@D0\` 等每轮动态计算的逻辑，仍由本地 Companion 端编译进当轮提示词，无需重复上传 Skill。
 `);
@@ -598,8 +581,7 @@ function renderUsageGuide({ includeFolderProtocol, skillName, skillHash }) {
  *   staticBlocks?: Array<Record<string, unknown> | string>,
  *   includeFolderProtocol?: boolean,
  *   includeMvuContract?: boolean,
- *   customNotes?: string,
- *   cardSummary?: string
+ *   customNotes?: string
  * }} [options]
  * @returns {{
  *   files: Array<{ path: string, content: string }>,
@@ -625,7 +607,6 @@ export function buildSkillPackage(options = {}) {
   });
   const includeFolderProtocol = presets.some((p) => p.id === 'folder-protocol-desktop');
   const customNotes = normalizeLf(options.customNotes ?? '').trim();
-  const cardSummary = normalizeLf(options.cardSummary ?? '').trim();
 
   const { keptBlocks, warnings } = sanitizeStaticBlocks(options.staticBlocks);
 
@@ -633,12 +614,6 @@ export function buildSkillPackage(options = {}) {
   if (noteMarkers.length > 0) {
     warnings.push(
       `自定义补充说明检测到 ${noteMarkers.join('、')}：这些动态逻辑请保留在每轮提示词中实时求值。`,
-    );
-  }
-  const cardMarkers = detectDynamicMarkers(cardSummary);
-  if (cardMarkers.length > 0) {
-    warnings.push(
-      `角色摘要检测到 ${cardMarkers.join('、')}：这些动态逻辑请保留在每轮提示词中实时求值。`,
     );
   }
 
@@ -665,13 +640,6 @@ export function buildSkillPackage(options = {}) {
     refEntries.push({
       path: flatPath,
       content: `${rawBody.trim()}\n`,
-    });
-  }
-
-  if (cardSummary) {
-    refEntries.push({
-      path: 'references/card-summary.md',
-      content: normalizeLf(`# 当前剧目与角色摘要\n\n${cardSummary}\n`),
     });
   }
 
@@ -711,7 +679,6 @@ export function buildSkillPackage(options = {}) {
     includeMvuContract,
     keptBlocks,
     customNotes,
-    cardSummary,
     referenceFiles,
   });
 
