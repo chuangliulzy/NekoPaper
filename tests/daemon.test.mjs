@@ -146,14 +146,14 @@ test('folder-channel to_gemini/from_gemini atomic roundtrip and cloud rejection'
     });
     assert.equal(written.bundleRelPath, 'to_gemini/turn_tn_roundtrip_01_part01.md');
     assert.equal(written.partCount, 1);
-    assert.equal(written.readProofTokens.length, 1);
-    assert.match(written.readProofTokens[0], /^[A-HJ-NP-Z2-9]{4}$/);
+    assert.equal(written.requireReadProof, false);
+    assert.deepEqual(written.readProofTokens, []);
     assert.ok(written.instruction.includes('to_gemini/turn_tn_roundtrip_01_part01.md'));
-    assert.ok(written.instruction.includes('parts_read'));
+    assert.equal(written.instruction.includes('parts_read'), false);
     assert.equal(fs.existsSync(written.bundlePath), true);
     const bundleContent = fs.readFileSync(written.bundlePath, 'utf8');
     assert.ok(bundleContent.includes('turn_nonce: "tn_roundtrip_01"'));
-    assert.ok(bundleContent.includes(`核验码：${written.readProofTokens[0]}`));
+    assert.equal(bundleContent.includes('核验码：'), false);
 
     // Writing a second turn creates distinct immutable part files and rotates the first out of to_gemini/
     const written2 = fc.writeTurnBundle({
@@ -168,13 +168,14 @@ test('folder-channel to_gemini/from_gemini atomic roundtrip and cloud rejection'
     assert.equal(fs.existsSync(path.join(dataDir, 'relay-archive', 'turn_tn_roundtrip_01_part01.md')), true);
     assert.equal(fs.existsSync(path.join(mountDir, 'archive')), false);
 
-    // Multi-part sharding test with small byte/line caps + rotation of ALL previous parts
+    // Multi-part sharding test with small byte/line caps + opt-in 2-char proof tokens + sequential-only wording
     const fcSharded = new FolderChannel({
       canonicalDataDir: dataDir,
       pollIntervalMs: 60_000,
       settleMs: 10,
       maxPartBytes: 1200,
       maxPartLines: 25,
+      requireReadProof: true,
     });
     fcSharded.configure({ enabled: true, path: mountDir });
     const longPrompt = Array.from({ length: 12 }, (_, i) => `## 段落 ${i + 1}\n` + '这是一段用来触发自动无截断分片的中文正文内容。\n'.repeat(4)).join('\n');
@@ -185,9 +186,14 @@ test('folder-channel to_gemini/from_gemini atomic roundtrip and cloud rejection'
       meta: { cardName: '林晚', floorIndex: 2 },
     });
     assert.ok(sharded.partCount >= 3, `Expected >= 3 shards, got ${sharded.partCount}`);
+    assert.equal(sharded.requireReadProof, true);
     assert.equal(sharded.readProofTokens.length, sharded.partCount);
+    assert.ok(sharded.instruction.includes('按顺序逐份'));
+    assert.ok(sharded.instruction.includes('不要并行'));
+    assert.ok(sharded.instruction.includes('parts_read'));
     assert.equal(fs.existsSync(written2.bundlePath), false);
     for (let i = 0; i < sharded.partCount; i++) {
+      assert.match(sharded.readProofTokens[i], /^[A-HJ-NP-Z2-9]{2}$/);
       const partText = fs.readFileSync(sharded.partPaths[i], 'utf8');
       assert.ok(partText.includes(`核验码：${sharded.readProofTokens[i]}`));
       assert.ok(partText.includes(`part: "${i + 1}/${sharded.partCount}"`));
@@ -195,14 +201,26 @@ test('folder-channel to_gemini/from_gemini atomic roundtrip and cloud rejection'
     const splitTest = splitContentIntoParts('line\n'.repeat(10), { maxBytes: 1024, maxLines: 100 });
     assert.equal(splitTest.length, 1);
 
+    // Default safe ceiling test: <= 40 KB & <= 650 lines (never > 800 lines) + tiny tail merge
+    const bigLine = 'a'.repeat(400);
+    const bigText = Array.from({ length: 160 }, () => bigLine).join('\n');
+    const bigParts = splitContentIntoParts(bigText);
+    assert.ok(bigParts.length >= 2);
+    for (const part of bigParts) {
+      assert.ok(Buffer.byteLength(part, 'utf8') <= 44 * 1024);
+      assert.ok(part.split('\n').length <= 720);
+    }
+    const tinyTail = splitContentIntoParts(`${'x'.repeat(39 * 1024)}\n\n## 尾\n短短一行`);
+    assert.equal(tinyTail.length, 1, 'Tiny <4KB tail shard should merge into previous chunk when within hard limit');
+
     const received = [];
     fc.on('reply', (payload) => received.push(payload));
 
-    // Write-stability check: file appended during settle window must NOT be archived early
+    // Write-stability check: file appended during settle window must NOT be archived early (no parts_read needed when OFF)
     const outFile = path.join(mountDir, 'from_gemini', 'out_tn_roundtrip_01.md');
     fs.writeFileSync(
       outFile,
-      `---\nturn_nonce: "tn_roundtrip_01"\nparts_read: "${written.readProofTokens[0]}"\n---\n门上的`,
+      '---\nturn_nonce: "tn_roundtrip_01"\n---\n门上的',
       'utf8',
     );
     const scanPromise = fc.scanNow();
@@ -218,6 +236,7 @@ test('folder-channel to_gemini/from_gemini atomic roundtrip and cloud rejection'
     assert.equal(found.length, 1);
     assert.equal(received.length, 1);
     assert.equal(received[0].turnNonce, 'tn_roundtrip_01');
+    assert.equal(received[0].verification.required, false);
     assert.equal(received[0].verification.verified, true);
     assert.ok(received[0].replyText.includes('门上的铜铃轻轻晃动了一声'));
 
@@ -1358,8 +1377,19 @@ test('desktop_folder enforces sharded parts_read proof verification, auto-retrie
     daemon.folder.maxPartBytes = 1200;
     daemon.folder.maxPartLines = 25;
     daemon.folder.settleMs = 0;
-    daemon.folder.configure({ enabled: true, path: relayDir });
-    daemon.stateMachine.updateFolderState({ enabled: true, path: relayDir, lastError: null, cloudWarning: null });
+    // Default must be OFF
+    assert.equal(daemon.getFullState().folder.requireReadProof, false);
+
+    // Enable requireReadProof via HTTP API
+    const cfgOn = await (await fetch(`${base}/api/mode-c/folder/config`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ enabled: true, path: relayDir, requireReadProof: true }),
+    })).json();
+    assert.equal(cfgOn.ok, true);
+    assert.equal(cfgOn.requireReadProof, true);
+    assert.equal(cfgOn.state.folder.requireReadProof, true);
+
     daemon.stateMachine.setTransport('desktop_folder');
     daemon.stateMachine.updateDock({ targetHwnd: 654321 });
 
@@ -1427,7 +1457,7 @@ test('desktop_folder enforces sharded parts_read proof verification, auto-retrie
     const countBefore2 = sentInstructions.length;
     fs.writeFileSync(
       path.join(relayDir, 'from_gemini', `out_${nonce2}.md`),
-      `---\nturn_nonce: "${nonce2}"\nparts_read: "ZZZZ"\n---\n初次漏读。\n`,
+      `---\nturn_nonce: "${nonce2}"\nparts_read: "ZZ"\n---\n初次漏读。\n`,
       'utf8',
     );
     await daemon.folder.scanNow();
@@ -1436,7 +1466,7 @@ test('desktop_folder enforces sharded parts_read proof verification, auto-retrie
 
     fs.writeFileSync(
       path.join(relayDir, 'from_gemini', `out_${nonce2}_r1.md`),
-      `---\nturn_nonce: "${nonce2}"\nparts_read: "YYYY"\n---\n重试依然漏读但用户选择仍采用。\n`,
+      `---\nturn_nonce: "${nonce2}"\nparts_read: "YY"\n---\n重试依然漏读但用户选择仍采用。\n`,
       'utf8',
     );
     await daemon.folder.scanNow();
@@ -1469,7 +1499,7 @@ test('desktop_folder enforces sharded parts_read proof verification, auto-retrie
     const nonce3 = send3.turnNonce;
     fs.writeFileSync(
       path.join(relayDir, 'from_gemini', `out_${nonce3}.md`),
-      `---\nturn_nonce: "${nonce3}"\nparts_read: "BAD1"\n---\n缺码回复。\n`,
+      `---\nturn_nonce: "${nonce3}"\nparts_read: "B1"\n---\n缺码回复。\n`,
       'utf8',
     );
     await daemon.folder.scanNow();
@@ -1485,8 +1515,161 @@ test('desktop_folder enforces sharded parts_read proof verification, auto-retrie
     assert.equal(retryRes.retryOutFile, `from_gemini/out_${nonce3}_r1.md`);
     assert.equal(retryRes.state.pendingUnverifiedReply, null);
     assert.equal(retryRes.state.pipeline.stage, 'waiting_reply');
+
+    // Finish turn 3 cleanly via manual accept/cancel before starting turn 4
+    await fetch(`${base}/api/mode-c/cancel`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ turnNonce: nonce3 }),
+    });
+
+    // Case 4: Toggle requireReadProof OFF via HTTP API -> commits immediately without parts_read
+    const cfgOff = await (await fetch(`${base}/api/mode-c/folder/config`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ enabled: true, path: relayDir, requireReadProof: false }),
+    })).json();
+    assert.equal(cfgOff.ok, true);
+    assert.equal(cfgOff.requireReadProof, false);
+    assert.equal(cfgOff.state.folder.requireReadProof, false);
+
+    const send4 = await daemon.dispatchSend({
+      text: '第 4 轮测试：关闭核验码后无需 parts_read 直接入库',
+      mode: 'rp',
+      trigger: 'send',
+      transport: 'desktop_folder',
+    });
+    assert.equal(send4.ok, true);
+    const nonce4 = send4.turnNonce;
+    assert.equal(daemon.folder.getExpectedProofs(nonce4), null);
+    assert.equal(send4.compiledPrompt.includes('parts_read'), false);
+
+    fs.writeFileSync(
+      path.join(relayDir, 'from_gemini', `out_${nonce4}.md`),
+      `---\nturn_nonce: "${nonce4}"\n---\n无验证码极速直出回复。\n`,
+      'utf8',
+    );
+    await daemon.folder.scanNow();
+    assert.equal(daemon.stateMachine.hasCommittedNonce(nonce4), true);
+    assert.equal(daemon.getFullState().pendingUnverifiedReply, null);
   } finally {
     await daemon.stop();
+    cleanup(root);
+  }
+});
+
+test('companion-web removes blocking Google Fonts, supports ETag 304 caching, and fast Poly1305 matches Node native ChaCha20-Poly1305', async () => {
+  const { injectCompanionBootIntoHtml, CompanionWebManager } = await import('../vendor/tavern-dist/agy/companion-web.js');
+  const nativeCrypto = await import('../vendor/tavern-dist/core/companion-crypto.js');
+  const browserCrypto = await import('../src/core/companion-crypto.ts');
+
+  // 1. No render-blocking Google Fonts tags
+  const injected = injectCompanionBootIntoHtml(
+    '<!doctype html><html><head><title>Test</title></head><body></body></html>',
+    JSON.stringify({ version: 'test', authenticated: false, desktopRelayOnline: true, e2e: true }),
+  );
+  assert.equal(injected.includes('fonts.googleapis.com'), false);
+  assert.equal(injected.includes('fonts.gstatic.com'), false);
+
+  // 2. Official RFC 8439 Section 2.8.2 vector + cross-implementation roundtrip + tamper rejection
+  const key = nativeCrypto.hexToBytes('808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f');
+  const nonce = nativeCrypto.hexToBytes('070000004041424344454647');
+  const aad = nativeCrypto.hexToBytes('50515253c0c1c2c3c4c5c6c7');
+  const pt = new Uint8Array(Buffer.from("Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it."));
+  const bSealed = browserCrypto.chacha20Poly1305Seal(key, nonce, pt, aad);
+  const nSealed = nativeCrypto.chacha20Poly1305Seal(key, nonce, pt, aad);
+  assert.equal(nativeCrypto.bytesToHex(bSealed.tag), '1ae10b594f09e26a7e902ecbd0600691');
+  assert.equal(nativeCrypto.bytesToHex(nSealed.tag), '1ae10b594f09e26a7e902ecbd0600691');
+
+  const badTag = new Uint8Array(bSealed.tag);
+  badTag[0] ^= 0x01;
+  assert.equal(browserCrypto.chacha20Poly1305Open(key, nonce, bSealed.ciphertext, badTag, aad), null);
+  assert.equal(nativeCrypto.chacha20Poly1305Open(key, nonce, nSealed.ciphertext, badTag, aad), null);
+
+  const keys = nativeCrypto.deriveCompanionKeys('1234-5678');
+  assert.equal(
+    browserCrypto.computeCompanionAuthProofWithKey(keys.authKey, 'chal-1'),
+    nativeCrypto.computeCompanionAuthProof('1234-5678', 'chal-1'),
+  );
+  const envFromBrowser = browserCrypto.encryptCompanionJson(keys.encKey, { hello: '手机伴侣' }, 'rpc:req');
+  assert.deepEqual(nativeCrypto.decryptCompanionJson(keys.encKey, envFromBrowser, 'rpc:req'), { hello: '手机伴侣' });
+
+  // 3. ETag + 304 Not Modified on GET /
+  const root = makeTempDir('tavern-companion-etag-');
+  const cw = new CompanionWebManager({
+    storage: {
+      rootDir: root,
+      getConfig: () => ({}),
+    },
+    getRuntimeVersion: () => '0.1.0-test',
+    loadAppHtml: () => '<!doctype html><html><head><title>App</title></head><body>ok</body></html>',
+    loadIconSvg: () => '<svg/>',
+    dispatchAppAction: async () => ({ content: [{ type: 'text', text: 'ok' }] }),
+    getStoryRevision: () => 'rev-1',
+  });
+  try {
+    const st = await cw.syncFromConfig({
+      enabled: true,
+      bindMode: 'local',
+      port: 29877,
+      publicTunnel: false,
+      publicTunnelEnabled: false,
+    });
+    const base = st.localUrl || `http://127.0.0.1:${st.port}`;
+    const res1 = await fetch(`${base}/`);
+    assert.equal(res1.status, 200);
+    const etag = res1.headers.get('etag');
+    assert.ok(etag && etag.length >= 8);
+    assert.equal(res1.headers.get('cache-control'), 'private, no-cache');
+    const html1 = await res1.text();
+    assert.equal(html1.includes('fonts.googleapis.com'), false);
+
+    const res2 = await fetch(`${base}/`, { headers: { 'If-None-Match': etag } });
+    assert.equal(res2.status, 304);
+
+    // 4. Gzip-before-encrypt RPC response shrinks payload and decrypts+gunzips cleanly
+    const { default: zlib } = await import('node:zlib');
+    const chal = await (await fetch(`${base}/api/challenge`)).json();
+    const proof = nativeCrypto.computeCompanionAuthProof(cw.ensureSecrets().pairCode, chal.nonce);
+    const authRes = await fetch(`${base}/api/auth`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ nonce: chal.nonce, proof }),
+    });
+    assert.equal(authRes.status, 200);
+    const cookie = (authRes.headers.get('set-cookie') || '').split(';')[0];
+    const cwKeys = nativeCrypto.deriveCompanionKeys(cw.ensureSecrets().pairCode);
+    const reqE2e = browserCrypto.encryptCompanionJson(cwKeys.encKey, { action: 'story_app_bootstrap', params: {} }, 'rpc:req');
+    const cwBig = new CompanionWebManager({
+      storage: { rootDir: root, getConfig: () => ({}) },
+      getRuntimeVersion: () => '0.1.0-test',
+      loadAppHtml: () => '<!doctype html><html><head><title>App</title></head><body>ok</body></html>',
+      loadIconSvg: () => '<svg/>',
+      dispatchAppAction: async () => ({
+        content: [{ type: 'text', text: 'ok' }],
+        structuredContent: { big: '重复的中文小说文本内容。'.repeat(200) },
+      }),
+      getStoryRevision: () => 'rev-2',
+    });
+    try {
+      const stBig = await cwBig.syncFromConfig({ enabled: true, bindMode: 'local', port: 29878, publicTunnel: false, publicTunnelEnabled: false });
+      const baseBig = stBig.localUrl || `http://127.0.0.1:${stBig.port}`;
+      const rpcGz = await (await fetch(`${baseBig}/api/rpc`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: cookie, 'X-Companion-Accept-Gzip': '1' },
+        body: JSON.stringify({ e2e: reqE2e }),
+      })).json();
+      assert.equal(rpcGz.gz, 1);
+      const rawGz = browserCrypto.decryptCompanionBytes(cwKeys.encKey, rpcGz.e2e, 'rpc:res');
+      assert.ok(rawGz && rawGz.length > 0);
+      const parsedGz = JSON.parse(zlib.gunzipSync(rawGz).toString('utf8'));
+      assert.equal(parsedGz.structuredContent.big.length, '重复的中文小说文本内容。'.length * 200);
+      assert.ok(rpcGz.e2e.length < 600, `Expected gzipped ciphertext << uncompressed JSON, got ${rpcGz.e2e.length}`);
+    } finally {
+      await cwBig.stop();
+    }
+  } finally {
+    await cw.stop();
     cleanup(root);
   }
 });

@@ -4,7 +4,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
-import { computeCompanionAuthProof, decryptCompanionJson, deriveCompanionKeys, encryptCompanionJson, formatCompanionPairCode, normalizeCompanionPairCode, } from '../core/companion-crypto.js';
+import { computeCompanionAuthProof, decryptCompanionJson, deriveCompanionKeys, encryptCompanionBytes, encryptCompanionJson, formatCompanionPairCode, normalizeCompanionPairCode, } from '../core/companion-crypto.js';
 import { MCP_REQUEST_CHUNK_ACTION, MCP_RESPONSE_CHUNK_ACTION } from '../core/mcp-response-chunker.js';
 import { renderQrSvg } from '../core/qr-svg.js';
 import { resolveCompanionWebConfig, } from '../core/types.js';
@@ -207,9 +207,6 @@ export function injectCompanionBootIntoHtml(html, bootstrapJson) {
         '<meta name="apple-mobile-web-app-status-bar-style" content="default" />',
         '<meta name="apple-mobile-web-app-title" content="TavernInAGY" />',
         '<meta name="theme-color" content="#f5efe6" />',
-        '<link rel="preconnect" href="https://fonts.googleapis.com" />',
-        '<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />',
-        '<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Serif+SC:wght@300;400;500&family=EB+Garamond:ital,wght@0,400;0,500;1,400&display=swap" />',
         '<link rel="manifest" href="/manifest.webmanifest" />',
         '<link rel="icon" type="image/svg+xml" href="/icon.svg" />',
         `<script>window.__TAVERN_COMPANION__ = ${bootstrapJson};</script>`,
@@ -576,16 +573,24 @@ export class CompanionWebManager {
         res.statusCode = status;
         res.end(JSON.stringify(body));
     }
-    sendEncryptedJson(res, status, body, aad) {
-        const e2e = encryptCompanionJson(this.getEncKey(), body, aad);
+    sendEncryptedJson(res, status, body, aad, req = null) {
+        const plainBuf = Buffer.from(JSON.stringify(body), 'utf8');
+        const acceptGz = Boolean(req && String(req.headers['x-companion-accept-gzip'] ?? '') === '1');
+        if (acceptGz && plainBuf.length >= 1024) {
+            const gzBuf = zlib.gzipSync(plainBuf, { level: 5 });
+            const e2e = encryptCompanionBytes(this.getEncKey(), gzBuf, aad);
+            this.sendJson(res, status, { e2e, gz: 1 });
+            return;
+        }
+        const e2e = encryptCompanionBytes(this.getEncKey(), plainBuf, aad);
         this.sendJson(res, status, { e2e });
     }
     getRenderedHtmlBuffers(authenticated, desktopRelayOnline) {
         const rawHtml = this.opts.loadAppHtml();
         const version = this.opts.getRuntimeVersion();
         const cacheKey = `${version}:${authenticated ? '1' : '0'}:${desktopRelayOnline ? '1' : '0'}:${rawHtml.length}`;
-        if (this.cachedHtmlKey === cacheKey && this.cachedHtmlPlain && this.cachedHtmlGzip) {
-            return { plain: this.cachedHtmlPlain, gzip: this.cachedHtmlGzip };
+        if (this.cachedHtmlKey === cacheKey && this.cachedHtmlPlain && this.cachedHtmlGzip && this.cachedHtmlEtag) {
+            return { plain: this.cachedHtmlPlain, gzip: this.cachedHtmlGzip, etag: this.cachedHtmlEtag };
         }
         const bootPayload = JSON.stringify({
             version,
@@ -596,10 +601,12 @@ export class CompanionWebManager {
         const rendered = injectCompanionBootIntoHtml(rawHtml, bootPayload);
         const plain = Buffer.from(rendered, 'utf8');
         const gzip = zlib.gzipSync(plain, { level: 6 });
+        const etag = `"${crypto.createHash('sha1').update(gzip).digest('hex').slice(0, 16)}"`;
         this.cachedHtmlKey = cacheKey;
         this.cachedHtmlPlain = plain;
         this.cachedHtmlGzip = gzip;
-        return { plain, gzip };
+        this.cachedHtmlEtag = etag;
+        return { plain, gzip, etag };
     }
     async handleRequest(req, res) {
         const method = (req.method ?? 'GET').toUpperCase();
@@ -725,15 +732,22 @@ export class CompanionWebManager {
             this.sendJson(res, 200, { ok: true });
             return;
         }
-        // Root HTML serves the gzip-compressed SPA (no user data inside; pairs cleanly via #pair= fragment)
+        // Root HTML serves the gzip-compressed SPA with ETag 304 revalidation (no user data inside; pairs cleanly via #pair= fragment)
         if (method === 'GET' && (pathname === '/' || pathname === '/index.html')) {
             this.applySecurityHeaders(res, 'text/html; charset=utf-8');
-            const { plain, gzip } = this.getRenderedHtmlBuffers(this.isAuthenticated(req), this.isDesktopRelayOnline());
+            const { plain, gzip, etag } = this.getRenderedHtmlBuffers(this.isAuthenticated(req), this.isDesktopRelayOnline());
+            res.setHeader('Cache-Control', 'private, no-cache');
+            res.setHeader('ETag', etag);
+            res.setHeader('Vary', 'Accept-Encoding');
+            if (String(req.headers['if-none-match'] ?? '').trim() === etag) {
+                res.statusCode = 304;
+                res.end();
+                return;
+            }
             const acceptEncoding = String(req.headers['accept-encoding'] ?? '');
             res.statusCode = 200;
             if (acceptEncoding.includes('gzip')) {
                 res.setHeader('Content-Encoding', 'gzip');
-                res.setHeader('Vary', 'Accept-Encoding');
                 res.end(gzip);
             }
             else {
@@ -849,7 +863,7 @@ export class CompanionWebManager {
                         content: result.content,
                         ...(sanitized !== undefined ? { structuredContent: sanitized } : {}),
                         ...(result.isError ? { isError: true } : {}),
-                    }, 'rpc:res');
+                    }, 'rpc:res', req);
                     if (action !== 'story_app_bootstrap' &&
                         action !== 'story_app_card_avatars' &&
                         action !== MCP_REQUEST_CHUNK_ACTION &&

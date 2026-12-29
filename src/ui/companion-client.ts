@@ -1,6 +1,7 @@
 import {
   bytesToHex,
-  computeCompanionAuthProof,
+  computeCompanionAuthProofWithKey,
+  decryptCompanionBytes,
   decryptCompanionJson,
   deriveCompanionKeys,
   encryptCompanionJson,
@@ -84,6 +85,54 @@ function clearStoredEncKey(): void {
   }
 }
 
+const TEXT_DECODER = new TextDecoder();
+
+function supportsGzipStream(): boolean {
+  return typeof DecompressionStream === 'function' && typeof Response === 'function' && typeof Blob === 'function';
+}
+
+async function gunzipBytesToString(gzBytes: Uint8Array): Promise<string> {
+  const copy = new Uint8Array(gzBytes.byteLength);
+  copy.set(gzBytes);
+  const ds = new DecompressionStream('gzip');
+  const stream = new Blob([copy]).stream().pipeThrough(ds);
+  return new Response(stream).text();
+}
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+  externalSignal?: AbortSignal,
+): Promise<Response> {
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = window.setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      window.clearTimeout(timer);
+      controller.abort();
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } catch (err) {
+    if (timedOut) {
+      throw new Error('连接超时，请检查电脑是否在线并点击重试');
+    }
+    throw err;
+  } finally {
+    window.clearTimeout(timer);
+    externalSignal?.removeEventListener('abort', onExternalAbort);
+  }
+}
+
 /**
  * Companion transport for running the TavernInAGY React UI in a mobile browser / PWA
  * over ChaCha20-Poly1305 encrypted HTTP + SSE with zero-wire-key `#pair=` authentication.
@@ -107,19 +156,24 @@ export class CompanionAppClient implements AppRpcClient {
     if (!/^\d{8}$/.test(code)) {
       return { ok: false, error: '请输入完整的 8 位数字配对码（支持带连字符或空格）。' };
     }
-    const chalRes = await fetch('/api/challenge', { credentials: 'same-origin' });
+    const chalRes = await fetchWithTimeout('/api/challenge', { credentials: 'same-origin' }, 15_000);
     const chalJson = (await chalRes.json().catch(() => ({}))) as { nonce?: string; error?: string };
     if (!chalRes.ok || !chalJson.nonce) {
       return { ok: false, error: chalJson.error ?? `获取配对挑战失败 (HTTP ${chalRes.status})` };
     }
 
-    const proof = computeCompanionAuthProof(code, chalJson.nonce);
-    const authRes = await fetch('/api/auth', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      credentials: 'same-origin',
-      body: JSON.stringify({ nonce: chalJson.nonce, proof }),
-    });
+    const { authKey, encKey } = deriveCompanionKeys(code);
+    const proof = computeCompanionAuthProofWithKey(authKey, chalJson.nonce);
+    const authRes = await fetchWithTimeout(
+      '/api/auth',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        body: JSON.stringify({ nonce: chalJson.nonce, proof }),
+      },
+      15_000,
+    );
     const authJson = (await authRes.json().catch(() => ({}))) as {
       ok?: boolean;
       error?: string;
@@ -129,7 +183,6 @@ export class CompanionAppClient implements AppRpcClient {
       return { ok: false, error: authJson.error ?? `配对失败 (HTTP ${authRes.status})` };
     }
 
-    const { encKey } = deriveCompanionKeys(code);
     this.encKey = encKey;
     saveStoredEncKey(encKey);
     if (window.__TAVERN_COMPANION__) {
@@ -241,20 +294,28 @@ export class CompanionAppClient implements AppRpcClient {
         : (params.arguments ?? {});
 
     const e2e = encryptCompanionJson(this.encKey, { action, params: actionParams }, 'rpc:req');
-    const res = await fetch('/api/rpc', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      credentials: 'same-origin',
-      signal: options?.signal,
-      body: JSON.stringify({ e2e }),
-    });
+    const acceptGz = supportsGzipStream();
+    const res = await fetchWithTimeout(
+      '/api/rpc',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(acceptGz ? { 'X-Companion-Accept-Gzip': '1' } : {}),
+        },
+        credentials: 'same-origin',
+        body: JSON.stringify({ e2e }),
+      },
+      20_000,
+      options?.signal,
+    );
 
     if (res.status === 401) {
       this.handleUnauthorized('登录会话或端到端密钥已失效，请重新配对。');
       throw new Error('登录已失效，请重新配对');
     }
 
-    const outer = (await res.json().catch(() => ({}))) as { e2e?: string; error?: string };
+    const outer = (await res.json().catch(() => ({}))) as { e2e?: string; gz?: number; error?: string };
     let payload: {
       content?: Array<{ type: 'text'; text: string }>;
       structuredContent?: Record<string, unknown>;
@@ -262,7 +323,24 @@ export class CompanionAppClient implements AppRpcClient {
       error?: string;
     };
     if (typeof outer.e2e === 'string') {
-      const dec = decryptCompanionJson<typeof payload>(this.encKey, outer.e2e, 'rpc:res');
+      let dec: typeof payload | null = null;
+      if (outer.gz === 1 && acceptGz) {
+        const rawBytes = decryptCompanionBytes(this.encKey, outer.e2e, 'rpc:res');
+        if (rawBytes) {
+          try {
+            const jsonText = await gunzipBytesToString(rawBytes);
+            dec = JSON.parse(jsonText) as typeof payload;
+          } catch {
+            try {
+              dec = JSON.parse(TEXT_DECODER.decode(rawBytes)) as typeof payload;
+            } catch {
+              dec = null;
+            }
+          }
+        }
+      } else {
+        dec = decryptCompanionJson<typeof payload>(this.encKey, outer.e2e, 'rpc:res');
+      }
       if (!dec) {
         this.handleUnauthorized('响应解密失败，请重新配对。');
         throw new Error('响应解密失败');
@@ -304,12 +382,16 @@ export class CompanionAppClient implements AppRpcClient {
       return { ok: false, error: '未配对' };
     }
     const e2e = encryptCompanionJson(this.encKey, { text }, 'send:req');
-    const res = await fetch('/api/send', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      credentials: 'same-origin',
-      body: JSON.stringify({ e2e }),
-    });
+    const res = await fetchWithTimeout(
+      '/api/send',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        body: JSON.stringify({ e2e }),
+      },
+      15_000,
+    );
     if (res.status === 401) {
       this.handleUnauthorized('登录已失效，请重新配对。');
       return { ok: false, error: '登录已失效，请重新配对' };

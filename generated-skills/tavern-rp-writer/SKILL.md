@@ -11,7 +11,7 @@ description: 用于沉浸式中文互动小说、角色扮演与酒馆风格创�
 
 - **Gemini Web 浏览器版 / 纯聊天 Mode C（默认）**：完全在聊天窗口中运行，**无需也不支持挂载本地文件夹**；请直接输出完整回复供 Companion 同步。
 - **Gemini Desktop App（Windows / macOS）**：**仅桌面端**支持 `Task` → `Connected folders` 可选目录挂载。
-- **当前技能包已开启桌面端可选目录协议**：当且仅当用户通过 Gemini 桌面端 `Connected folders` 发起且本轮消息指向 `to_gemini/turn_<turn_nonce>_part01.md`（或全部分片 `part01..partNN.md`）时，执行桌面端全分片核验与单向读写协议；否则仍按纯聊天 Mode C 直接回复。
+- **当前技能包已开启桌面端可选目录协议**：当且仅当用户通过 Gemini 桌面端 `Connected folders` 发起且本轮消息指向 `to_gemini/turn_<turn_nonce>_part01.md`（或全部分片 `part01..partNN.md`）时，执行桌面端顺序全分片阅读与单向读写协议（若分片含核验码则同步回填 `parts_read`）；否则仍按纯聊天 Mode C 直接回复。
 
 ## 2. 核心写作预设守则（直接生效）
 
@@ -66,8 +66,8 @@ description: 用于沉浸式中文互动小说、角色扮演与酒馆风格创�
 ## 4. 桌面端可选挂载目录协议（Desktop-Only Opt-in）
 
 适用范围：仅限 **Gemini Desktop App（Windows / macOS）** 中开启 `Task` → `Connected folders` 时生效；**Gemini Web 版与纯聊天 Mode C 无需且不支持挂载本地目录**。
-全分片强制核验：每轮完整上下文按无截断上限（≤ 28 KB）拆分为 `to_gemini/turn_<turn_nonce>_part01.md` .. `partNN.md`；**必须按顺序逐份完整读取全部 N 份文件**（可并行调用读文件工具，**严禁跳读、严禁使用 grep/findstr/tail/head 或脚本抽取核验码**）。
-回填核验码并一次写入：将每份文件末尾的 4 位核验码按序用 `-` 连接，填入输出文件 `from_gemini/out_<nonce>.md` 顶部 YAML frontmatter 的 `parts_read: "AAAA-BBBB-..."`，守护进程会做硬核验（漏片将拒绝入库并打回补读重写 `out_<nonce>_r1.md`）。
+顺序全分片阅读：每轮完整上下文按无截断上限（≤ 40 KB / ≤ 650 行，严格低于单次 800 行限制）拆分为 `to_gemini/turn_<turn_nonce>_part01.md` .. `partNN.md`；**必须按 `part01` → `partNN` 顺序逐份完整读取全部 N 份文件**（**不要并行或乱序读取，严禁跳读、严禁使用 grep/findstr/tail/head 或脚本抽取**）。
+自适应核验码（免重传切换）：**若本轮分片末尾带有 2 位「核验码」**，收集并按序用 `-` 连接填入输出文件 `from_gemini/out_<nonce>.md` 顶部 `parts_read: "AA-BB-..."`（守护进程硬核验，漏片将打回补读重写 `out_<nonce>_r1.md`）；**若本轮分片末尾不含「核验码」**，不要寻找、填写或编造 `parts_read`，顶部仅保留 `turn_nonce` 直接创作写入。
 极简回执：写入完成后，在聊天窗口仅回复一行简短回执（如 `已写入 out_<nonce>.md`），保持目录整洁、不覆盖或删除历史文件。
 
 ## 参考文档索引

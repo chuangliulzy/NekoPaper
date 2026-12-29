@@ -345,7 +345,7 @@ function renderSkillMd({
 
   if (includeFolderProtocol && folderPreset) {
     lines.push(
-      '- **当前技能包已开启桌面端可选目录协议**：当且仅当用户通过 Gemini 桌面端 `Connected folders` 发起且本轮消息指向 `to_gemini/turn_<turn_nonce>_part01.md`（或全部分片 `part01..partNN.md`）时，执行桌面端全分片核验与单向读写协议；否则仍按纯聊天 Mode C 直接回复。',
+      '- **当前技能包已开启桌面端可选目录协议**：当且仅当用户通过 Gemini 桌面端 `Connected folders` 发起且本轮消息指向 `to_gemini/turn_<turn_nonce>_part01.md`（或全部分片 `part01..partNN.md`）时，执行桌面端顺序全分片阅读与单向读写协议（若分片含核验码则同步回填 `parts_read`）；否则仍按纯聊天 Mode C 直接回复。',
     );
   } else {
     lines.push(

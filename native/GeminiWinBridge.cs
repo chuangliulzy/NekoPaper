@@ -21,11 +21,13 @@ namespace TavernGeminiDesktop
         public const uint WS_MAXIMIZEBOX = 0x00010000;
         public const uint WS_EX_TOOLWINDOW = 0x00000080;
         public const uint WS_EX_TOPMOST = 0x00000008;
+        public const uint WS_EX_NOACTIVATE = 0x08000000;
 
         // ShowWindow commands
         public const int SW_HIDE = 0;
         public const int SW_SHOWNORMAL = 1;
         public const int SW_SHOWNOACTIVATE = 4;
+        public const int SW_SHOWMINNOACTIVE = 7;
         public const int SW_RESTORE = 9;
 
         // GetWindow commands
@@ -36,12 +38,14 @@ namespace TavernGeminiDesktop
         public const uint SWP_NOMOVE = 0x0002;
         public const uint SWP_NOZORDER = 0x0004;
         public const uint SWP_NOACTIVATE = 0x0010;
+        public const uint SWP_FRAMECHANGED = 0x0020;
         public const uint SWP_SHOWWINDOW = 0x0040;
         public const uint SWP_HIDEWINDOW = 0x0080;
         public const uint SWP_NOOWNERZORDER = 0x0200;
         public const uint SWP_ASYNCWINDOWPOS = 0x4000;
 
         public static readonly IntPtr HWND_TOP = new IntPtr(0);
+        public static readonly IntPtr HWND_BOTTOM = new IntPtr(1);
         public static readonly IntPtr HWND_NOTOPMOST = new IntPtr(-2);
 
         // DWM attributes
@@ -77,6 +81,21 @@ namespace TavernGeminiDesktop
         public const ushort VK_CONTROL = 0x11;
         public const ushort VK_RETURN = 0x0D;
         public const ushort VK_V = 0x56;
+
+        // Window messages for silent background input (no SetForegroundWindow, no Z-order change)
+        public const uint WM_ACTIVATE = 0x0006;
+        public const uint WM_SETFOCUS = 0x0007;
+        public const uint WM_KILLFOCUS = 0x0008;
+        public const uint WM_NCACTIVATE = 0x0086;
+        public const uint WM_KEYDOWN = 0x0100;
+        public const uint WM_KEYUP = 0x0101;
+        public const uint WM_CHAR = 0x0102;
+        public const uint WM_MOUSEMOVE = 0x0200;
+        public const uint WM_LBUTTONDOWN = 0x0201;
+        public const uint WM_LBUTTONUP = 0x0202;
+        public const int WA_INACTIVE = 0;
+        public const int WA_ACTIVE = 1;
+        public const int MK_LBUTTON = 0x0001;
 
         // Clipboard constants
         public const uint CF_UNICODETEXT = 13;
@@ -237,6 +256,9 @@ namespace TavernGeminiDesktop
         public static extern bool SetForegroundWindow(IntPtr hWnd);
 
         [DllImport("user32.dll")]
+        public static extern bool EnableWindow(IntPtr hWnd, bool bEnable);
+
+        [DllImport("user32.dll")]
         public static extern bool BringWindowToTop(IntPtr hWnd);
 
         [DllImport("user32.dll")]
@@ -259,6 +281,24 @@ namespace TavernGeminiDesktop
             }
             return GetWindowLong32(hWnd, nIndex).ToInt64();
         }
+
+        [DllImport("user32.dll", EntryPoint = "SetWindowLong")]
+        private static extern IntPtr SetWindowLong32(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
+
+        [DllImport("user32.dll", EntryPoint = "SetWindowLongPtr")]
+        private static extern IntPtr SetWindowLongPtr64(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
+
+        public static long SetWindowLongAuto(IntPtr hWnd, int nIndex, long dwNewLong)
+        {
+            if (IntPtr.Size == 8)
+            {
+                return SetWindowLongPtr64(hWnd, nIndex, new IntPtr(dwNewLong)).ToInt64();
+            }
+            return SetWindowLong32(hWnd, nIndex, new IntPtr(dwNewLong)).ToInt64();
+        }
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern uint MapVirtualKeyW(uint uCode, uint uMapType);
 
         [DllImport("user32.dll")]
         public static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
@@ -284,6 +324,12 @@ namespace TavernGeminiDesktop
 
         [DllImport("user32.dll")]
         public static extern bool SetCursorPos(int X, int Y);
+
+        [DllImport("user32.dll")]
+        public static extern bool ScreenToClient(IntPtr hWnd, ref POINT lpPoint);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
 
         [DllImport("user32.dll")]
         public static extern bool OpenClipboard(IntPtr hWndNewOwner);
@@ -2641,7 +2687,7 @@ namespace TavernGeminiDesktop
             return res;
         }
 
-        private static bool TryInvokeAtMentionSkill(IntPtr hwnd, string skillName, out string matchedItemName)
+        private static bool TryInvokeAtMentionSkill(IntPtr hwnd, string skillName, bool allowMouseClick, out string matchedItemName)
         {
             matchedItemName = null;
             if (string.IsNullOrEmpty(skillName))
@@ -2689,17 +2735,20 @@ namespace TavernGeminiDesktop
                         {
                             return true;
                         }
-                        try
+                        if (allowMouseClick)
                         {
-                            System.Windows.Rect br = item.Current.BoundingRectangle;
-                            if (!br.IsEmpty && br.Width > 4 && br.Height > 4)
+                            try
                             {
-                                ClipboardHelper.ClickAt((int)(br.Left + br.Width / 2), (int)(br.Top + br.Height / 2));
-                                return true;
+                                System.Windows.Rect br = item.Current.BoundingRectangle;
+                                if (!br.IsEmpty && br.Width > 4 && br.Height > 4)
+                                {
+                                    ClipboardHelper.ClickAt((int)(br.Left + br.Width / 2), (int)(br.Top + br.Height / 2));
+                                    return true;
+                                }
                             }
-                        }
-                        catch
-                        {
+                            catch
+                            {
+                            }
                         }
                     }
                 }
@@ -2898,8 +2947,7 @@ namespace TavernGeminiDesktop
             Stopwatch sw = Stopwatch.StartNew();
             do
             {
-                string curVal = TryReadInputValue(input);
-                bool hasText = !string.IsNullOrEmpty(curVal) && curVal.Trim().Length > 0;
+                bool hasText = !IsInputBlank(input, null);
                 try
                 {
                     ScanResult s = ScanWindow(hwnd, cfg);
@@ -2958,52 +3006,11 @@ namespace TavernGeminiDesktop
             return false;
         }
 
-        public static Dictionary<string, object> SendText(
-            IntPtr hwnd,
-            string text,
-            bool autoSend,
-            bool useCtrlEnter,
-            SelectorStore store)
+        private static void TryParseLeadingSkill(string fullText, out string skillName, out string remainderText)
         {
-            SelectorConfig cfg = store.GetConfig();
-
-            // Focus target window FIRST so an idle page reload begins before we capture UIA elements
-            bool usedAttach;
-            bool focused = WindowUtils.FocusWindow(hwnd, out usedAttach);
-            if (!focused)
-            {
-                throw new InvalidOperationException("Failed to bring target window to foreground for paste");
-            }
-            // Give Chromium renderer time to complete window activation before scanning/input events
-            Thread.Sleep(150);
-
-            ScanResult scan = ScanWindow(hwnd, cfg);
-            ElementMatch input = PickBestSingle(scan.Inputs, true);
-            ElementMatch sendBtn = PickBestSingle(scan.Sends, true);
-
-            bool pageReloaded = false;
-            bool focusedInput = FocusAndClickLiveInput(hwnd, cfg, ref input, 7000, ref pageReloaded);
-            if (input == null)
-            {
-                Dictionary<string, object> notReady = new Dictionary<string, object>();
-                notReady.Add("ok", false);
-                notReady.Add("focusedTarget", focused);
-                notReady.Add("usedAttachThreadInput", usedAttach);
-                notReady.Add("inputFound", false);
-                notReady.Add("focusedInput", false);
-                notReady.Add("pageReloaded", pageReloaded);
-                notReady.Add("error", "Gemini 输入框未就绪（页面可能仍在刷新或未打开对话界面），已取消粘贴。");
-                return notReady;
-            }
-
-            string fullText = text ?? string.Empty;
-            string skillName = null;
-            string remainderText = fullText;
-            bool skillChipTriggered = false;
-            string skillChipMatchedName = null;
-
-            // Detect leading "@skill-name " so we trigger Gemini Desktop's real @ Skills popup chip!
-            if (fullText.StartsWith("@", StringComparison.Ordinal))
+            skillName = null;
+            remainderText = fullText ?? string.Empty;
+            if (!string.IsNullOrEmpty(fullText) && fullText.StartsWith("@", StringComparison.Ordinal))
             {
                 int spaceIdx = fullText.IndexOf(' ');
                 if (spaceIdx > 1 && spaceIdx <= 66)
@@ -3024,67 +3031,343 @@ namespace TavernGeminiDesktop
                     }
                 }
             }
+        }
 
-            bool restored = false;
-            int skippedFormats = 0;
-            bool entryConfirmed = false;
-            ElementMatch enabledSendBtn = null;
-            int copyCountBeforeSubmit = scan.Copies.Count;
+        private static IntPtr MakeLParam(int x, int y)
+        {
+            int packed = (x & 0xFFFF) | ((y & 0xFFFF) << 16);
+            return new IntPtr(packed);
+        }
 
-            for (int entryPass = 0; entryPass < 2; entryPass++)
+        private static bool TryScrollIntoView(ElementMatch input)
+        {
+            if (input == null || input.Element == null) return false;
+            try
             {
-                skillChipTriggered = false;
-                skillChipMatchedName = null;
-
-                if (entryPass > 0)
+                object patObj;
+                if (input.Element.TryGetCurrentPattern(ScrollItemPattern.Pattern, out patObj))
                 {
-                    Thread.Sleep(400);
-                    input = null;
-                    focusedInput = FocusAndClickLiveInput(hwnd, cfg, ref input, 6000, ref pageReloaded);
-                    if (input == null)
+                    ScrollItemPattern sp = patObj as ScrollItemPattern;
+                    if (sp != null)
+                    {
+                        sp.ScrollIntoView();
+                        return true;
+                    }
+                }
+            }
+            catch
+            {
+            }
+            return false;
+        }
+
+        private static bool IsInputBlank(ElementMatch input, string baselineValue)
+        {
+            if (input == null || input.Element == null) return true;
+            try
+            {
+                string cls = input.Element.Current.ClassName ?? string.Empty;
+                if (cls.IndexOf("ql-blank", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    return true;
+                }
+            }
+            catch
+            {
+            }
+            string val = TryReadInputValue(input);
+            string trimmed = (val ?? string.Empty).Trim();
+            if (trimmed.Length == 0)
+            {
+                return true;
+            }
+            if (!string.IsNullOrEmpty(baselineValue) &&
+                string.Equals(trimmed, baselineValue.Trim(), StringComparison.Ordinal))
+            {
+                return true;
+            }
+            if (string.Equals(trimmed, "Ask a follow-up", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(trimmed, "Ask Gemini", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(trimmed, "Enter a prompt for Gemini", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(trimmed, "Describe a task", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(trimmed, "向 Gemini 提问", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(trimmed, "向 Gemini 提問", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+            return false;
+        }
+
+        private static void PostUnicodeChars(IntPtr hwnd, string text)
+        {
+            if (string.IsNullOrEmpty(text)) return;
+            IntPtr charLp = new IntPtr(1);
+            for (int i = 0; i < text.Length; i++)
+            {
+                char ch = text[i];
+                if (ch == '\r') continue;
+                if (ch == '\n') ch = ' ';
+                NativeMethods.PostMessage(hwnd, NativeMethods.WM_CHAR, new IntPtr((int)ch), charLp);
+                if ((i & 7) == 7)
+                {
+                    Thread.Sleep(2);
+                }
+            }
+        }
+
+        private static void TryClearBackgroundInput(ElementMatch input)
+        {
+            if (input == null || input.Element == null) return;
+            try
+            {
+                object patObj;
+                if (input.Element.TryGetCurrentPattern(ValuePattern.Pattern, out patObj))
+                {
+                    ValuePattern vp = patObj as ValuePattern;
+                    if (vp != null && !vp.Current.IsReadOnly)
+                    {
+                        vp.SetValue(string.Empty);
+                        Thread.Sleep(150);
+                        TryScrollIntoView(input);
+                        Thread.Sleep(150);
+                    }
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private static bool IsBackgroundInputUsable(ElementMatch input)
+        {
+            if (input == null || input.Element == null) return false;
+            try
+            {
+                object patObj;
+                if (!input.Element.TryGetCurrentPattern(ValuePattern.Pattern, out patObj))
+                {
+                    return false;
+                }
+                ValuePattern vp = patObj as ValuePattern;
+                if (vp == null) return false;
+                return !vp.Current.IsReadOnly;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static string ExtractVerificationSnippet(string fullText)
+        {
+            string trimmed = (fullText ?? string.Empty).Trim();
+            if (trimmed.Length == 0) return string.Empty;
+            int tnIdx = trimmed.IndexOf("tn_", StringComparison.OrdinalIgnoreCase);
+            if (tnIdx >= 0)
+            {
+                int end = tnIdx;
+                int limit = Math.Min(trimmed.Length, tnIdx + 24);
+                while (end < limit)
+                {
+                    char c = trimmed[end];
+                    if (c == ' ' || c == '\t' || c == '\r' || c == '\n' ||
+                        c == ')' || c == '）' || c == ',' || c == '，' ||
+                        c == '；' || c == ';' || c == '。')
                     {
                         break;
                     }
+                    end++;
                 }
-
-                if (!string.IsNullOrEmpty(skillName))
+                if (end > tnIdx + 3)
                 {
-                    // First attempt: real Shift+2 keystroke opens Gemini's @ Skills dropdown reliably
-                    ClipboardHelper.SendAtKey();
-                    for (int attempt = 0; attempt < 8; attempt++)
+                    return trimmed.Substring(tnIdx, end - tnIdx);
+                }
+            }
+            return trimmed.Substring(0, Math.Min(16, trimmed.Length));
+        }
+
+        private static bool VerifyBackgroundInputReady(
+            IntPtr hwnd,
+            SelectorConfig cfg,
+            ElementMatch input,
+            ValuePattern vp,
+            string fullText,
+            string baselineVal,
+            string expectedSnippet,
+            bool autoSend,
+            int waitMs,
+            out ElementMatch enabledSendBtn,
+            out int copyCountBeforeSubmit)
+        {
+            enabledSendBtn = null;
+            copyCountBeforeSubmit = 0;
+            bool retriedSetValue = false;
+            string trimmedFull = (fullText ?? string.Empty).Trim();
+            int minAcceptableLen = Math.Min(12, trimmedFull.Length);
+            Stopwatch sw = Stopwatch.StartNew();
+            do
+            {
+                TryScrollIntoView(input);
+                Thread.Sleep(140);
+                bool notBlank = !IsInputBlank(input, baselineVal);
+                bool textMatched = false;
+                if (notBlank)
+                {
+                    if (string.IsNullOrEmpty(expectedSnippet))
                     {
-                        Thread.Sleep(160);
-                        if (TryInvokeAtMentionSkill(hwnd, skillName, out skillChipMatchedName))
+                        textMatched = true;
+                    }
+                    else
+                    {
+                        string curVal = TryReadInputValue(input) ?? string.Empty;
+                        if (curVal.IndexOf(expectedSnippet, StringComparison.OrdinalIgnoreCase) >= 0)
                         {
-                            skillChipTriggered = true;
-                            Thread.Sleep(300);
-                            break;
+                            textMatched = true;
+                        }
+                        else if (minAcceptableLen > 0 && curVal.Trim().Length >= minAcceptableLen && !string.Equals(curVal.Trim(), (baselineVal ?? string.Empty).Trim(), StringComparison.Ordinal))
+                        {
+                            textMatched = true;
                         }
                     }
-
-                    // Second attempt: re-validate live editor, clear any stray char, and retry real Shift+2
-                    if (!skillChipTriggered)
+                }
+                if (!textMatched && !retriedSetValue && vp != null && sw.ElapsedMilliseconds >= 1000)
+                {
+                    retriedSetValue = true;
+                    try
                     {
-                        if (!IsInputElementAlive(input))
+                        vp.SetValue(fullText ?? string.Empty);
+                    }
+                    catch
+                    {
+                    }
+                    Thread.Sleep(200);
+                    TryScrollIntoView(input);
+                    Thread.Sleep(150);
+                }
+                try
+                {
+                    ScanResult s = ScanWindow(hwnd, cfg);
+                    copyCountBeforeSubmit = s.Copies.Count;
+                    ElementMatch candSend = PickBestSingle(s.Sends, true);
+                    bool sendReady = false;
+                    if (candSend != null && candSend.Element != null)
+                    {
+                        try
                         {
-                            focusedInput = FocusAndClickLiveInput(hwnd, cfg, ref input, 6000, ref pageReloaded);
+                            sendReady = candSend.Element.Current.IsEnabled;
                         }
-                        if (input != null && IsInputElementAlive(input))
+                        catch
                         {
-                            ClickInputElement(input);
-                            ClipboardHelper.SendCtrlAAndBackspace();
-                            Thread.Sleep(140);
-                            ClipboardHelper.SendAtKey();
-                            for (int attempt = 0; attempt < 8; attempt++)
-                            {
-                                Thread.Sleep(160);
-                                if (TryInvokeAtMentionSkill(hwnd, skillName, out skillChipMatchedName))
-                                {
-                                    skillChipTriggered = true;
-                                    Thread.Sleep(300);
-                                    break;
-                                }
-                            }
+                        }
+                    }
+                    if (sendReady)
+                    {
+                        enabledSendBtn = candSend;
+                    }
+                    if (textMatched && (!autoSend || sendReady))
+                    {
+                        return true;
+                    }
+                }
+                catch
+                {
+                    if (textMatched && !autoSend) return true;
+                }
+                if (sw.ElapsedMilliseconds >= waitMs) break;
+            }
+            while (sw.ElapsedMilliseconds < waitMs);
+            return false;
+        }
+
+        private static bool TryBackgroundPostMessageSend(
+            IntPtr hwnd,
+            string fullText,
+            bool autoSend,
+            string skillName,
+            string remainderText,
+            SelectorStore store,
+            out Dictionary<string, object> result,
+            out string failReason)
+        {
+            result = null;
+            failReason = null;
+            if (hwnd == IntPtr.Zero || !NativeMethods.IsWindow(hwnd) || NativeMethods.IsIconic(hwnd))
+            {
+                failReason = "window_invalid_or_minimized";
+                return false;
+            }
+            if (NativeMethods.GetForegroundWindow() != hwnd)
+            {
+                // Empirical Electron 45 check: unfocused PostMessage with WM_ACTIVATE/WM_LBUTTONDOWN steals focus even with WS_EX_NOACTIVATE
+                failReason = "postmsg_requires_unfocused_support";
+                return false;
+            }
+            SelectorConfig cfg = store.GetConfig();
+            ScanResult scan;
+            try
+            {
+                scan = ScanWindow(hwnd, cfg);
+            }
+            catch
+            {
+                failReason = "scan_failed";
+                return false;
+            }
+            ElementMatch input = PickBestSingle(scan.Inputs, true);
+            if (!IsInputElementAlive(input))
+            {
+                failReason = "input_not_found";
+                return false;
+            }
+
+            NativeMethods.POINT pt;
+            try
+            {
+                System.Windows.Rect br = input.Element.Current.BoundingRectangle;
+                pt.X = (int)(br.Left + Math.Min(80.0, br.Width / 3.0));
+                pt.Y = (int)(br.Top + br.Height / 2.0);
+                if (!NativeMethods.ScreenToClient(hwnd, ref pt))
+                {
+                    failReason = "screen_to_client_failed";
+                    return false;
+                }
+            }
+            catch
+            {
+                failReason = "bounds_unavailable";
+                return false;
+            }
+
+            int copyCountBeforeSubmit = scan.Copies.Count;
+            string baselineVal = TryReadInputValue(input);
+            IntPtr lParam = MakeLParam(pt.X, pt.Y);
+            bool skillChipTriggered = false;
+            string skillChipMatchedName = null;
+
+            // Wake Chromium Aura internally WITHOUT changing Z-order, foreground window, cursor, or clipboard
+            NativeMethods.PostMessage(hwnd, NativeMethods.WM_ACTIVATE, new IntPtr(NativeMethods.WA_ACTIVE), IntPtr.Zero);
+            NativeMethods.PostMessage(hwnd, NativeMethods.WM_SETFOCUS, IntPtr.Zero, IntPtr.Zero);
+            Thread.Sleep(50);
+            NativeMethods.PostMessage(hwnd, NativeMethods.WM_MOUSEMOVE, IntPtr.Zero, lParam);
+            NativeMethods.PostMessage(hwnd, NativeMethods.WM_LBUTTONDOWN, new IntPtr(NativeMethods.MK_LBUTTON), lParam);
+            Thread.Sleep(25);
+            NativeMethods.PostMessage(hwnd, NativeMethods.WM_LBUTTONUP, IntPtr.Zero, lParam);
+            Thread.Sleep(80);
+
+            try
+            {
+                if (!string.IsNullOrEmpty(skillName))
+                {
+                    IntPtr lpAt = new IntPtr(1 | ((int)NativeMethods.MapVirtualKeyW(0x32, 0) << 16));
+                    NativeMethods.PostMessage(hwnd, NativeMethods.WM_CHAR, new IntPtr((int)'@'), lpAt);
+                    for (int attempt = 0; attempt < 4; attempt++)
+                    {
+                        Thread.Sleep(130);
+                        if (TryInvokeAtMentionSkill(hwnd, skillName, false, out skillChipMatchedName))
+                        {
+                            skillChipTriggered = true;
+                            Thread.Sleep(200);
+                            break;
                         }
                     }
 
@@ -3092,157 +3375,717 @@ namespace TavernGeminiDesktop
                     {
                         if (!string.IsNullOrEmpty(remainderText))
                         {
-                            bool remRestored;
-                            int remSkipped;
-                            TryPasteChunk(hwnd, " " + remainderText, out remRestored, out remSkipped);
-                            restored = remRestored;
-                            skippedFormats = remSkipped;
+                            PostUnicodeChars(hwnd, " " + remainderText);
                         }
                     }
                     else
                     {
-                        if (!IsInputElementAlive(input) || NativeMethods.GetForegroundWindow() != hwnd)
+                        string curCheck = TryReadInputValue(input);
+                        if (IsInputBlank(input, baselineVal) || (curCheck.IndexOf('@') < 0 && curCheck.IndexOf('＠') < 0))
                         {
-                            focusedInput = FocusAndClickLiveInput(hwnd, cfg, ref input, 6000, ref pageReloaded);
+                            failReason = "wm_char_ignored_unfocused";
+                            return false;
                         }
-                        if (input != null && IsInputElementAlive(input))
-                        {
-                            // Clean up any partial '@' / fullwidth '＠' and ALWAYS preserve leading "@"
-                            string curVal = TryReadInputValue(input);
-                            if (!string.IsNullOrEmpty(curVal))
-                            {
-                                ClipboardHelper.SendCtrlAAndBackspace();
-                                Thread.Sleep(100);
-                            }
-                            bool remRestored;
-                            int remSkipped;
-                            TryPasteChunk(hwnd, "@" + skillName + " " + remainderText, out remRestored, out remSkipped);
-                            restored = remRestored;
-                            skippedFormats = remSkipped;
-                        }
+                        PostUnicodeChars(hwnd, skillName + " " + remainderText);
                     }
                 }
                 else
                 {
-                    if (!TryPasteChunk(hwnd, fullText, out restored, out skippedFormats))
+                    PostUnicodeChars(hwnd, fullText);
+                    Thread.Sleep(120);
+                    if (IsInputBlank(input, baselineVal))
                     {
-                        if (entryPass == 0)
-                        {
-                            continue;
-                        }
-                        throw new InvalidOperationException("Failed to write CF_UNICODETEXT to clipboard");
+                        failReason = "wm_char_ignored_unfocused";
+                        return false;
                     }
                 }
 
-                entryConfirmed = VerifyInputHasTextOrSendReady(
-                    hwnd,
-                    cfg,
-                    input,
-                    900,
-                    out enabledSendBtn,
-                    out copyCountBeforeSubmit);
-                if (entryConfirmed)
+                Thread.Sleep(120);
+                ElementMatch enabledSendBtn;
+                bool ready = VerifyBackgroundInputReady(hwnd, cfg, input, null, fullText, baselineVal, ExtractVerificationSnippet(fullText), autoSend, 900, out enabledSendBtn, out copyCountBeforeSubmit);
+                if (!ready)
                 {
-                    break;
+                    TryClearBackgroundInput(input);
+                    failReason = IsInputBlank(input, baselineVal) ? "wm_char_ignored_unfocused" : "send_not_enabled";
+                    return false;
                 }
-            }
 
-            if (!entryConfirmed)
-            {
-                Dictionary<string, object> failedEntry = new Dictionary<string, object>();
-                failedEntry.Add("ok", false);
-                failedEntry.Add("focusedTarget", focused);
-                failedEntry.Add("usedAttachThreadInput", usedAttach);
-                failedEntry.Add("inputFound", input != null);
-                failedEntry.Add("focusedInput", focusedInput);
-                failedEntry.Add("pageReloaded", pageReloaded);
-                failedEntry.Add("copyCountBeforeSubmit", copyCountBeforeSubmit);
-                failedEntry.Add("error", "Gemini 页面可能刚刷新导致输入未写入输入框，已中止自动发送以避免误操作，请确认页面就绪后重试。");
-                return failedEntry;
-            }
-
-            string submitMethod = "none";
-            if (autoSend)
-            {
-                Thread.Sleep(80);
-                bool invoked = false;
-                if (enabledSendBtn != null)
+                string submitMethod = "uia-background-postmsg-set";
+                if (autoSend)
                 {
+                    bool invoked = false;
                     try
                     {
-                        if (enabledSendBtn.Element.Current.IsEnabled)
+                        invoked = TryInvoke(enabledSendBtn.Element);
+                    }
+                    catch
+                    {
+                        invoked = false;
+                    }
+                    if (!invoked)
+                    {
+                        NativeMethods.PostMessage(hwnd, NativeMethods.WM_KEYDOWN, new IntPtr((int)NativeMethods.VK_RETURN), IntPtr.Zero);
+                        Thread.Sleep(20);
+                        NativeMethods.PostMessage(hwnd, NativeMethods.WM_KEYUP, new IntPtr((int)NativeMethods.VK_RETURN), IntPtr.Zero);
+                        submitMethod = "uia-background-postmsg-enter";
+                    }
+                    else
+                    {
+                        submitMethod = "uia-background-postmsg-send";
+                    }
+
+                    bool submitted = false;
+                    Stopwatch sw = Stopwatch.StartNew();
+                    while (sw.ElapsedMilliseconds < 1200)
+                    {
+                        TryScrollIntoView(input);
+                        Thread.Sleep(150);
+                        if (IsInputBlank(input, baselineVal))
                         {
-                            invoked = TryInvoke(enabledSendBtn.Element);
-                            if (invoked)
+                            submitted = true;
+                            break;
+                        }
+                        try
+                        {
+                            ScanResult afterScan = ScanWindow(hwnd, cfg);
+                            if (afterScan.Stops.Count > 0)
                             {
-                                submitMethod = "uia-send-button";
+                                submitted = true;
+                                break;
+                            }
+                            ElementMatch afterSend = PickBestSingle(afterScan.Sends, true);
+                            if (afterSend == null || !afterSend.Element.Current.IsEnabled)
+                            {
+                                submitted = true;
+                                break;
+                            }
+                        }
+                        catch
+                        {
+                        }
+                    }
+                    if (!submitted)
+                    {
+                        TryClearBackgroundInput(input);
+                        failReason = "submit_not_confirmed";
+                        return false;
+                    }
+                }
+
+                Dictionary<string, object> okRes = new Dictionary<string, object>();
+                okRes.Add("ok", true);
+                okRes.Add("sendMode", "background-postmsg");
+                okRes.Add("focusedTarget", false);
+                okRes.Add("usedAttachThreadInput", false);
+                okRes.Add("inputFound", true);
+                okRes.Add("focusedInput", false);
+                okRes.Add("pageReloaded", false);
+                okRes.Add("copyCountBeforeSubmit", copyCountBeforeSubmit);
+                okRes.Add("clipboardRestored", true);
+                okRes.Add("skippedClipboardFormats", 0);
+                okRes.Add("restoredPreviousForeground", false);
+                okRes.Add("submitMethod", submitMethod);
+                okRes.Add("chars", (fullText ?? string.Empty).Length);
+                if (!string.IsNullOrEmpty(skillName))
+                {
+                    okRes.Add("skillName", skillName);
+                    okRes.Add("skillChipTriggered", skillChipTriggered);
+                    if (skillChipMatchedName != null) okRes.Add("skillChipMatchedName", skillChipMatchedName);
+                }
+                result = okRes;
+                return true;
+            }
+            finally
+            {
+                if (NativeMethods.GetForegroundWindow() != hwnd)
+                {
+                    NativeMethods.PostMessage(hwnd, NativeMethods.WM_KILLFOCUS, IntPtr.Zero, IntPtr.Zero);
+                    NativeMethods.PostMessage(hwnd, NativeMethods.WM_ACTIVATE, new IntPtr(NativeMethods.WA_INACTIVE), IntPtr.Zero);
+                }
+            }
+        }
+
+        private static bool TryBackgroundSendText(
+            IntPtr hwnd,
+            string fullText,
+            bool autoSend,
+            string skillName,
+            SelectorStore store,
+            out Dictionary<string, object> result,
+            out string failReason)
+        {
+            result = null;
+            failReason = null;
+            if (hwnd == IntPtr.Zero || !NativeMethods.IsWindow(hwnd))
+            {
+                failReason = "window_invalid";
+                return false;
+            }
+            bool isIconic = NativeMethods.IsIconic(hwnd);
+            IntPtr prevFg = NativeMethods.GetForegroundWindow();
+            IntPtr prevZ = NativeMethods.GetWindow(hwnd, NativeMethods.GW_HWNDPREV);
+            bool useDisableGuard = !isIconic && prevFg != hwnd;
+            bool disabledApplied = false;
+
+            SelectorConfig cfg = store.GetConfig();
+            ScanResult scan;
+            try
+            {
+                scan = ScanWindow(hwnd, cfg);
+            }
+            catch
+            {
+                failReason = "scan_failed";
+                return false;
+            }
+            ElementMatch input = PickBestSingle(scan.Inputs, true);
+            if (!IsBackgroundInputUsable(input))
+            {
+                failReason = "input_not_found";
+                return false;
+            }
+            object patObj;
+            if (!input.Element.TryGetCurrentPattern(ValuePattern.Pattern, out patObj))
+            {
+                failReason = "no_value_pattern";
+                return false;
+            }
+            ValuePattern vp = patObj as ValuePattern;
+            if (vp == null)
+            {
+                failReason = "no_value_pattern";
+                return false;
+            }
+            try
+            {
+                if (vp.Current.IsReadOnly)
+                {
+                    failReason = "value_readonly";
+                    return false;
+                }
+            }
+            catch
+            {
+                failReason = "value_readonly_check_failed";
+                return false;
+            }
+
+            try
+            {
+                if (useDisableGuard)
+                {
+                    // Option A: empirically prevents un-minimized Chromium from raising Z-order during ValuePattern.SetValue
+                    NativeMethods.EnableWindow(hwnd, false);
+                    disabledApplied = true;
+                }
+
+                // Flush deferred Blink AX tree BEFORE reading baselineVal so prior-turn stale text is cleared
+                TryScrollIntoView(input);
+                Thread.Sleep(120);
+
+                int copyCountBeforeSubmit = scan.Copies.Count;
+                string baselineVal = TryReadInputValue(input);
+                string expectedSnippet = ExtractVerificationSnippet(fullText);
+                try
+                {
+                    vp.SetValue(fullText ?? string.Empty);
+                }
+                catch
+                {
+                    failReason = "set_value_threw";
+                    return false;
+                }
+
+                // Crucial for Electron 45: ScrollIntoView flushes deferred Blink AX tree immediately
+                Thread.Sleep(180);
+                TryScrollIntoView(input);
+                Thread.Sleep(180);
+
+                ElementMatch enabledSendBtn;
+                bool ready = VerifyBackgroundInputReady(hwnd, cfg, input, vp, fullText, baselineVal, expectedSnippet, autoSend, 3000, out enabledSendBtn, out copyCountBeforeSubmit);
+                if (!ready)
+                {
+                    TryClearBackgroundInput(input);
+                    failReason = IsInputBlank(input, baselineVal) ? "set_value_empty" : "send_not_enabled";
+                    return false;
+                }
+
+                if (autoSend)
+                {
+                    bool invoked = false;
+                    try
+                    {
+                        invoked = TryInvoke(enabledSendBtn.Element);
+                    }
+                    catch
+                    {
+                        invoked = false;
+                    }
+                    if (!invoked)
+                    {
+                        TryClearBackgroundInput(input);
+                        failReason = "invoke_failed";
+                        return false;
+                    }
+
+                    // Confirm background submit actually fired (editor cleared/blank, Stop button appeared, or Send disabled)
+                    bool submitted = false;
+                    bool retriedInvoke = false;
+                    int pollIdx = 0;
+                    Stopwatch sw = Stopwatch.StartNew();
+                    while (sw.ElapsedMilliseconds < 3500)
+                    {
+                        TryScrollIntoView(input);
+                        Thread.Sleep(150);
+                        pollIdx++;
+                        if (IsInputBlank(input, baselineVal))
+                        {
+                            submitted = true;
+                            break;
+                        }
+                        if (pollIdx % 2 == 0 || sw.ElapsedMilliseconds >= 400)
+                        {
+                            try
+                            {
+                                ScanResult afterScan = ScanWindow(hwnd, cfg);
+                                if (afterScan.Stops.Count > 0)
+                                {
+                                    submitted = true;
+                                    break;
+                                }
+                                ElementMatch afterSend = PickBestSingle(afterScan.Sends, true);
+                                if (afterSend == null || !afterSend.Element.Current.IsEnabled)
+                                {
+                                    submitted = true;
+                                    break;
+                                }
+                                if (!retriedInvoke && sw.ElapsedMilliseconds >= 1400 && afterSend != null && afterSend.Element.Current.IsEnabled)
+                                {
+                                    retriedInvoke = true;
+                                    try { TryInvoke(afterSend.Element); } catch { }
+                                }
+                            }
+                            catch
+                            {
                             }
                         }
                     }
-                    catch
+                    if (!submitted)
                     {
+                        TryClearBackgroundInput(input);
+                        failReason = "submit_not_confirmed";
+                        return false;
                     }
                 }
-                if (!invoked && sendBtn != null)
+
+                bool zRaised = useDisableGuard && prevZ != IntPtr.Zero && prevZ != hwnd && NativeMethods.GetWindow(hwnd, NativeMethods.GW_HWNDPREV) != prevZ;
+                bool stayedMinimized = NativeMethods.IsIconic(hwnd);
+
+                Dictionary<string, object> bgRes = new Dictionary<string, object>();
+                bgRes.Add("ok", true);
+                bgRes.Add("sendMode", isIconic ? "background-uia-minimized" : (useDisableGuard ? (zRaised ? "foreground-restored" : "background-uia-no-raise") : "background-uia"));
+                bgRes.Add("wasMinimized", isIconic);
+                bgRes.Add("stayedMinimized", stayedMinimized);
+                bgRes.Add("zOrderPreserved", !zRaised);
+                bgRes.Add("focusedTarget", zRaised);
+                bgRes.Add("usedAttachThreadInput", false);
+                bgRes.Add("inputFound", true);
+                bgRes.Add("focusedInput", false);
+                bgRes.Add("pageReloaded", false);
+                bgRes.Add("copyCountBeforeSubmit", copyCountBeforeSubmit);
+                bgRes.Add("clipboardRestored", true);
+                bgRes.Add("skippedClipboardFormats", 0);
+                bgRes.Add("restoredPreviousForeground", false);
+                bgRes.Add("submitMethod", autoSend ? "uia-background-send-button" : "uia-background-set-value");
+                bgRes.Add("chars", (fullText ?? string.Empty).Length);
+                if (!string.IsNullOrEmpty(skillName))
                 {
-                    try
+                    bgRes.Add("skillName", skillName);
+                    bgRes.Add("skillChipTriggered", true);
+                }
+                result = bgRes;
+                return true;
+            }
+            finally
+            {
+                if (disabledApplied)
+                {
+                    try { NativeMethods.EnableWindow(hwnd, true); } catch { }
+                }
+                if (useDisableGuard)
+                {
+                    if (prevZ != IntPtr.Zero && prevZ != hwnd && NativeMethods.IsWindow(prevZ) && NativeMethods.GetWindow(hwnd, NativeMethods.GW_HWNDPREV) != prevZ)
                     {
-                        if (sendBtn.Element.Current.IsEnabled)
+                        try
                         {
-                            invoked = TryInvoke(sendBtn.Element);
-                            if (invoked)
-                            {
-                                submitMethod = "uia-send-button";
-                            }
+                            NativeMethods.SetWindowPos(
+                                hwnd,
+                                prevZ,
+                                0, 0, 0, 0,
+                                NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_NOOWNERZORDER);
+                        }
+                        catch
+                        {
                         }
                     }
-                    catch
+                    if (prevFg != IntPtr.Zero && prevFg != hwnd && NativeMethods.IsWindow(prevFg) && NativeMethods.GetForegroundWindow() == hwnd)
                     {
+                        try { NativeMethods.SetForegroundWindow(prevFg); } catch { }
                     }
                 }
-                if (!invoked)
+            }
+        }
+
+        public static Dictionary<string, object> SendText(
+            IntPtr hwnd,
+            string text,
+            bool autoSend,
+            bool useCtrlEnter,
+            SelectorStore store)
+        {
+            string fullText = text ?? string.Empty;
+            string skillName;
+            string remainderText;
+            TryParseLeadingSkill(fullText, out skillName, out remainderText);
+
+            // Capture user's current foreground window, minimized state, & Gemini's Z-order BEFORE touching focus
+            bool wasIconic = hwnd != IntPtr.Zero && NativeMethods.IsWindow(hwnd) && NativeMethods.IsIconic(hwnd);
+            IntPtr prevFg = NativeMethods.GetForegroundWindow();
+            IntPtr prevZ = (hwnd != IntPtr.Zero && NativeMethods.IsWindow(hwnd))
+                ? NativeMethods.GetWindow(hwnd, NativeMethods.GW_HWNDPREV)
+                : IntPtr.Zero;
+            bool shouldRestore = prevFg != IntPtr.Zero && prevFg != hwnd && NativeMethods.IsWindow(prevFg);
+
+            string bgPostMsgReason = null;
+            string bgUiaReason = null;
+
+            if (wasIconic || prevFg != hwnd)
+            {
+                // Silent background path FIRST for BOTH minimized and un-minimized-behind-windows (zero popup, zero raise)
+                bgPostMsgReason = wasIconic ? "skipped_minimized" : "skipped_background_unfocused";
+                Dictionary<string, object> bgRes;
+                if (TryBackgroundSendText(hwnd, fullText, autoSend, skillName, store, out bgRes, out bgUiaReason))
                 {
-                    // Re-scan quickly in case Send button only became enabled after paste
-                    try
-                    {
-                        ScanResult afterScan = ScanWindow(hwnd, cfg);
-                        ElementMatch afterSend = PickBestSingle(afterScan.Sends, true);
-                        if (afterSend != null && afterSend.Element.Current.IsEnabled && TryInvoke(afterSend.Element))
-                        {
-                            invoked = true;
-                            submitMethod = "uia-send-button-rescan";
-                        }
-                    }
-                    catch
-                    {
-                    }
+                    bgRes.Add("bgPostMsgReason", bgPostMsgReason);
+                    return bgRes;
                 }
-                if (!invoked && NativeMethods.GetForegroundWindow() == hwnd)
+            }
+            else
+            {
+                // Gemini is already foreground: PostMessageW gets full @ skill chip cleanly
+                Dictionary<string, object> bgPostRes;
+                if (TryBackgroundPostMessageSend(hwnd, fullText, autoSend, skillName, remainderText, store, out bgPostRes, out bgPostMsgReason))
                 {
-                    ClipboardHelper.SendEnter(useCtrlEnter);
-                    submitMethod = useCtrlEnter ? "ctrl-enter" : "enter";
+                    return bgPostRes;
+                }
+
+                Dictionary<string, object> bgRes;
+                if (TryBackgroundSendText(hwnd, fullText, autoSend, skillName, store, out bgRes, out bgUiaReason))
+                {
+                    bgRes.Add("bgPostMsgReason", bgPostMsgReason);
+                    return bgRes;
                 }
             }
 
-            Dictionary<string, object> res = new Dictionary<string, object>();
-            res.Add("ok", true);
-            res.Add("focusedTarget", focused);
-            res.Add("usedAttachThreadInput", usedAttach);
-            res.Add("inputFound", input != null);
-            res.Add("focusedInput", focusedInput);
-            res.Add("pageReloaded", pageReloaded);
-            res.Add("copyCountBeforeSubmit", copyCountBeforeSubmit);
-            res.Add("clipboardRestored", restored);
-            res.Add("skippedClipboardFormats", skippedFormats);
-            res.Add("submitMethod", submitMethod);
-            res.Add("chars", fullText.Length);
-            if (!string.IsNullOrEmpty(skillName))
+            // Tier 2: Foreground paste/send fallback with immediate restoration of previous foreground & Z-order
+            SelectorConfig cfg = store.GetConfig();
+            try
             {
-                res.Add("skillName", skillName);
-                res.Add("skillChipTriggered", skillChipTriggered);
-                if (skillChipMatchedName != null) res.Add("skillChipMatchedName", skillChipMatchedName);
+                bool usedAttach;
+                bool focused = WindowUtils.FocusWindow(hwnd, out usedAttach);
+                if (!focused)
+                {
+                    throw new InvalidOperationException("Failed to bring target window to foreground for paste");
+                }
+                // Give Chromium renderer time to complete window activation before scanning/input events
+                Thread.Sleep(150);
+
+                ScanResult scan = ScanWindow(hwnd, cfg);
+                ElementMatch input = PickBestSingle(scan.Inputs, true);
+                ElementMatch sendBtn = PickBestSingle(scan.Sends, true);
+
+                bool pageReloaded = false;
+                bool focusedInput = FocusAndClickLiveInput(hwnd, cfg, ref input, 7000, ref pageReloaded);
+                if (input == null)
+                {
+                    Dictionary<string, object> notReady = new Dictionary<string, object>();
+                    notReady.Add("ok", false);
+                    notReady.Add("sendMode", shouldRestore ? "foreground-restored" : "foreground");
+                    notReady.Add("restoredPreviousForeground", shouldRestore);
+                    notReady.Add("focusedTarget", focused);
+                    notReady.Add("usedAttachThreadInput", usedAttach);
+                    notReady.Add("inputFound", false);
+                    notReady.Add("focusedInput", false);
+                    notReady.Add("pageReloaded", pageReloaded);
+                    notReady.Add("error", "Gemini 输入框未就绪（页面可能仍在刷新或未打开对话界面），已取消粘贴。");
+                    return notReady;
+                }
+
+                bool skillChipTriggered = false;
+                string skillChipMatchedName = null;
+                bool restored = false;
+                int skippedFormats = 0;
+                bool entryConfirmed = false;
+                ElementMatch enabledSendBtn = null;
+                int copyCountBeforeSubmit = scan.Copies.Count;
+
+                for (int entryPass = 0; entryPass < 2; entryPass++)
+                {
+                    skillChipTriggered = false;
+                    skillChipMatchedName = null;
+
+                    if (entryPass > 0)
+                    {
+                        Thread.Sleep(400);
+                        input = null;
+                        focusedInput = FocusAndClickLiveInput(hwnd, cfg, ref input, 6000, ref pageReloaded);
+                        if (input == null)
+                        {
+                            break;
+                        }
+                    }
+
+                    if (!string.IsNullOrEmpty(skillName))
+                    {
+                        // First attempt: real Shift+2 keystroke opens Gemini's @ Skills dropdown reliably
+                        ClipboardHelper.SendAtKey();
+                        for (int attempt = 0; attempt < 8; attempt++)
+                        {
+                            Thread.Sleep(160);
+                            if (TryInvokeAtMentionSkill(hwnd, skillName, true, out skillChipMatchedName))
+                            {
+                                skillChipTriggered = true;
+                                Thread.Sleep(300);
+                                break;
+                            }
+                        }
+
+                        // Second attempt: re-validate live editor, clear any stray char, and retry real Shift+2
+                        if (!skillChipTriggered)
+                        {
+                            if (!IsInputElementAlive(input))
+                            {
+                                focusedInput = FocusAndClickLiveInput(hwnd, cfg, ref input, 6000, ref pageReloaded);
+                            }
+                            if (input != null && IsInputElementAlive(input))
+                            {
+                                ClickInputElement(input);
+                                ClipboardHelper.SendCtrlAAndBackspace();
+                                Thread.Sleep(140);
+                                ClipboardHelper.SendAtKey();
+                                for (int attempt = 0; attempt < 8; attempt++)
+                                {
+                                    Thread.Sleep(160);
+                                    if (TryInvokeAtMentionSkill(hwnd, skillName, true, out skillChipMatchedName))
+                                    {
+                                        skillChipTriggered = true;
+                                        Thread.Sleep(300);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+
+                        if (skillChipTriggered)
+                        {
+                            if (!string.IsNullOrEmpty(remainderText))
+                            {
+                                bool remRestored;
+                                int remSkipped;
+                                TryPasteChunk(hwnd, " " + remainderText, out remRestored, out remSkipped);
+                                restored = remRestored;
+                                skippedFormats = remSkipped;
+                            }
+                        }
+                        else
+                        {
+                            if (!IsInputElementAlive(input) || NativeMethods.GetForegroundWindow() != hwnd)
+                            {
+                                focusedInput = FocusAndClickLiveInput(hwnd, cfg, ref input, 6000, ref pageReloaded);
+                            }
+                            if (input != null && IsInputElementAlive(input))
+                            {
+                                // Clean up any partial '@' / fullwidth '＠' and ALWAYS preserve leading "@"
+                                string curVal = TryReadInputValue(input);
+                                if (!string.IsNullOrEmpty(curVal))
+                                {
+                                    ClipboardHelper.SendCtrlAAndBackspace();
+                                    Thread.Sleep(100);
+                                }
+                                bool remRestored;
+                                int remSkipped;
+                                TryPasteChunk(hwnd, "@" + skillName + " " + remainderText, out remRestored, out remSkipped);
+                                restored = remRestored;
+                                skippedFormats = remSkipped;
+                            }
+                        }
+                    }
+                    else
+                    {
+                        if (!TryPasteChunk(hwnd, fullText, out restored, out skippedFormats))
+                        {
+                            if (entryPass == 0)
+                            {
+                                continue;
+                            }
+                            throw new InvalidOperationException("Failed to write CF_UNICODETEXT to clipboard");
+                        }
+                    }
+
+                    entryConfirmed = VerifyInputHasTextOrSendReady(
+                        hwnd,
+                        cfg,
+                        input,
+                        900,
+                        out enabledSendBtn,
+                        out copyCountBeforeSubmit);
+                    if (entryConfirmed)
+                    {
+                        break;
+                    }
+                }
+
+                if (!entryConfirmed)
+                {
+                    Dictionary<string, object> failedEntry = new Dictionary<string, object>();
+                    failedEntry.Add("ok", false);
+                    failedEntry.Add("sendMode", shouldRestore ? "foreground-restored" : "foreground");
+                    failedEntry.Add("restoredPreviousForeground", shouldRestore);
+                    failedEntry.Add("focusedTarget", focused);
+                    failedEntry.Add("usedAttachThreadInput", usedAttach);
+                    failedEntry.Add("inputFound", input != null);
+                    failedEntry.Add("focusedInput", focusedInput);
+                    failedEntry.Add("pageReloaded", pageReloaded);
+                    failedEntry.Add("copyCountBeforeSubmit", copyCountBeforeSubmit);
+                    failedEntry.Add("error", "Gemini 页面可能刚刷新导致输入未写入输入框，已中止自动发送以避免误操作，请确认页面就绪后重试。");
+                    return failedEntry;
+                }
+
+                string submitMethod = "none";
+                if (autoSend)
+                {
+                    Thread.Sleep(80);
+                    bool invoked = false;
+                    if (enabledSendBtn != null)
+                    {
+                        try
+                        {
+                            if (enabledSendBtn.Element.Current.IsEnabled)
+                            {
+                                invoked = TryInvoke(enabledSendBtn.Element);
+                                if (invoked)
+                                {
+                                    submitMethod = "uia-send-button";
+                                }
+                            }
+                        }
+                        catch
+                        {
+                        }
+                    }
+                    if (!invoked && sendBtn != null)
+                    {
+                        try
+                        {
+                            if (sendBtn.Element.Current.IsEnabled)
+                            {
+                                invoked = TryInvoke(sendBtn.Element);
+                                if (invoked)
+                                {
+                                    submitMethod = "uia-send-button";
+                                }
+                            }
+                        }
+                        catch
+                        {
+                        }
+                    }
+                    if (!invoked)
+                    {
+                        // Re-scan quickly in case Send button only became enabled after paste
+                        try
+                        {
+                            ScanResult afterScan = ScanWindow(hwnd, cfg);
+                            ElementMatch afterSend = PickBestSingle(afterScan.Sends, true);
+                            if (afterSend != null && afterSend.Element.Current.IsEnabled && TryInvoke(afterSend.Element))
+                            {
+                                invoked = true;
+                                submitMethod = "uia-send-button-rescan";
+                            }
+                        }
+                        catch
+                        {
+                        }
+                    }
+                    if (!invoked && NativeMethods.GetForegroundWindow() == hwnd)
+                    {
+                        ClipboardHelper.SendEnter(useCtrlEnter);
+                        submitMethod = useCtrlEnter ? "ctrl-enter" : "enter";
+                    }
+                }
+
+                Dictionary<string, object> res = new Dictionary<string, object>();
+                res.Add("ok", true);
+                res.Add("sendMode", shouldRestore ? "foreground-restored" : "foreground");
+                res.Add("bgPostMsgReason", bgPostMsgReason);
+                res.Add("bgUiaReason", bgUiaReason);
+                res.Add("restoredPreviousForeground", shouldRestore);
+                res.Add("focusedTarget", focused);
+                res.Add("usedAttachThreadInput", usedAttach);
+                res.Add("inputFound", input != null);
+                res.Add("focusedInput", focusedInput);
+                res.Add("pageReloaded", pageReloaded);
+                res.Add("copyCountBeforeSubmit", copyCountBeforeSubmit);
+                res.Add("clipboardRestored", restored);
+                res.Add("skippedClipboardFormats", skippedFormats);
+                res.Add("submitMethod", submitMethod);
+                res.Add("chars", fullText.Length);
+                if (!string.IsNullOrEmpty(skillName))
+                {
+                    res.Add("skillName", skillName);
+                    res.Add("skillChipTriggered", skillChipTriggered);
+                    if (skillChipMatchedName != null) res.Add("skillChipMatchedName", skillChipMatchedName);
+                }
+                return res;
             }
-            return res;
+            finally
+            {
+                if (wasIconic && hwnd != IntPtr.Zero && NativeMethods.IsWindow(hwnd))
+                {
+                    try
+                    {
+                        NativeMethods.ShowWindow(hwnd, NativeMethods.SW_SHOWMINNOACTIVE);
+                    }
+                    catch
+                    {
+                    }
+                }
+                if (shouldRestore)
+                {
+                    try
+                    {
+                        IntPtr insertAfter = (prevZ != IntPtr.Zero && prevZ != hwnd && NativeMethods.IsWindow(prevZ))
+                            ? prevZ
+                            : prevFg;
+                        NativeMethods.SetWindowPos(
+                            hwnd,
+                            insertAfter,
+                            0, 0, 0, 0,
+                            NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_NOOWNERZORDER);
+                    }
+                    catch
+                    {
+                    }
+                    try
+                    {
+                        bool restoreAttach;
+                        WindowUtils.FocusWindow(prevFg, out restoreAttach);
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
         }
 
         public static Dictionary<string, object> ReadReply(IntPtr hwnd, SelectorStore store)

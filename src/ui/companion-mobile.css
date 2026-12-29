@@ -284,6 +284,7 @@
 /* Slim single-line mobile composer + collapsible toolbar tray */
 .app-shell.is-companion-web .composer-dock {
   position: relative;
+  z-index: 30;
   padding: 6px 8px max(8px, env(safe-area-inset-bottom));
   gap: 6px;
   border-top: 1px solid var(--ink-border);
@@ -389,31 +390,40 @@
   flex-shrink: 0;
 }
 
-/* Floating auto-dismissing status toast (takes 0 layout height) */
+/* Floating auto-dismissing status toast at top (never overlaps bottom composer/buttons) */
 .cm-toast {
   position: fixed;
   left: 50%;
-  bottom: calc(62px + env(safe-area-inset-bottom));
+  top: calc(50px + env(safe-area-inset-top));
+  bottom: auto;
   transform: translateX(-50%);
   max-width: calc(100vw - 28px);
   padding: 6px 12px;
   border-radius: 999px;
   border: 1px solid var(--ink-border-strong);
-  background: rgba(24, 21, 18, 0.92);
+  background: rgba(24, 21, 18, 0.94);
   color: var(--ink-text-bright);
   font-size: 12px;
   line-height: 1.4;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  z-index: 35;
+  z-index: 45;
   box-shadow: 0 4px 16px rgba(0, 0, 0, 0.38);
-  cursor: pointer;
+  pointer-events: none;
 }
 
 .cm-toast.is-error {
   border-color: rgba(201, 79, 79, 0.65);
   color: #f3b2b2;
+}
+
+/* Remove 300ms delay & Safari tap-highlight jitter on mobile controls */
+.app-shell.is-companion-web button,
+.app-shell.is-companion-web select,
+.app-shell.is-companion-web label.btn {
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
 }
 
 /* Prevent iOS Safari auto-zoom on form fields & keep iframes within viewport */
@@ -444,9 +454,8 @@
 }
 
 .app-shell[data-theme="muji-white"].is-companion-web .cm-header {
-  background-color: rgba(255, 255, 255, 0.88);
+  background-color: #faf8f4;
   border-bottom: 1px solid rgba(210, 205, 195, 0.72);
-  backdrop-filter: blur(10px);
 }
 
 .app-shell[data-theme="muji-white"].is-companion-web .cm-title {
@@ -581,9 +590,8 @@
 }
 
 .app-shell[data-theme="muji-white"].is-companion-web .composer-dock {
-  background-color: rgba(255, 255, 255, 0.9);
+  background-color: #faf8f4;
   border-top: 1px solid rgba(210, 205, 195, 0.65);
-  backdrop-filter: blur(10px);
 }
 
 .app-shell[data-theme="muji-white"].is-companion-web .composer-input {

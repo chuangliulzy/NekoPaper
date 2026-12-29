@@ -378,6 +378,7 @@
     sendDraft: '',
     folderPathDraft: '',
     folderEnabledDraft: false,
+    folderRequireProofDraft: false,
   };
 
   function normalizeState(raw) {
@@ -396,7 +397,7 @@
       chatDirty: Boolean(raw.chatDirty),
       desync: raw.desync && raw.desync.active !== false ? raw.desync : null,
       dock: raw.dock || { mode: 'free', side: 'right', targetHwnd: '' },
-      folder: raw.folder || raw.folderChannel || { enabled: false, path: '', cloudWarning: '' },
+      folder: raw.folder || raw.folderChannel || { enabled: false, path: '', requireReadProof: false, cloudWarning: '' },
       tokenEstimate: typeof raw.tokenEstimate === 'number' ? raw.tokenEstimate : 0,
       rotationThreshold: typeof raw.rotationThreshold === 'number' ? raw.rotationThreshold : 0,
       lastCompiledPrompt: raw.lastCompiledPrompt || (raw.inFlightTurn && raw.inFlightTurn.compiledPrompt) || '',
@@ -433,6 +434,9 @@
     }
     if (next.folder && typeof next.folder.enabled === 'boolean' && appState.activeDrawer !== 'transport') {
       appState.folderEnabledDraft = next.folder.enabled;
+    }
+    if (next.folder && typeof next.folder.requireReadProof === 'boolean' && appState.activeDrawer !== 'transport') {
+      appState.folderRequireProofDraft = next.folder.requireReadProof;
     }
     if (next.lastTurnNonce && !appState.manualNonceDraft) {
       appState.manualNonceDraft = next.lastTurnNonce;
@@ -1089,7 +1093,7 @@
     });
   }
 
-  function actionSaveFolder(explicitPath) {
+  function actionSaveFolder(explicitPath, customMsg) {
     return withBusy('folder', function () {
       var st = appState.data || {};
       var rawPath =
@@ -1100,14 +1104,18 @@
       appState.folderPathDraft = normalizedPath;
       return api('/api/mode-c/folder/config', {
         method: 'POST',
-        body: { enabled: Boolean(appState.folderEnabledDraft), path: normalizedPath },
+        body: {
+          enabled: Boolean(appState.folderEnabledDraft),
+          path: normalizedPath,
+          requireReadProof: Boolean(appState.folderRequireProofDraft),
+        },
       })
         .then(function (res) {
           if (res.state) applyIncomingState(res.state, true);
           else if (res.folder) applyIncomingState({ folder: res.folder }, false);
           var warn = (res.folder && (res.folder.cloudWarning || res.folder.cloudSyncWarning)) || res.warning;
           if (warn) toast(warn, 'warn');
-          else toast('桌面端目录协议配置已保存', 'ok');
+          else toast(customMsg || '桌面端目录协议配置已保存', 'ok');
         })
         .catch(function (err) {
           toast('保存目录配置失败：' + err.message, 'error');
@@ -1687,6 +1695,18 @@
       checked: Boolean(appState.folderEnabledDraft),
       onChange: function (e) { appState.folderEnabledDraft = e.target.checked; },
     });
+    var proofToggle = el('input', {
+      type: 'checkbox',
+      checked: Boolean(appState.folderRequireProofDraft),
+      onChange: function (e) {
+        var next = e.target.checked;
+        appState.folderRequireProofDraft = next;
+        void actionSaveFolder(
+          folderPathInput.value,
+          next ? '已开启分片全读核验码（下一轮生效）' : '已关闭分片全读核验码（下一轮生效）'
+        );
+      },
+    });
 
     return el('div', { className: 'mc-drawer' }, [
       renderDrawerHeader('传输与挂载目录', el('span', { className: 'mc-badge', textContent: transportLabel(st.transport) })),
@@ -1713,6 +1733,12 @@
           el('span', { className: 'mc-badge warn', textContent: '仅限桌面端' }),
         ]),
         el('label', { className: 'mc-row', style: 'cursor:pointer; margin-bottom:6px;' }, [folderToggle, el('span', { textContent: '启用桌面端文件夹通道' })]),
+        el('label', { className: 'mc-row', style: 'cursor:pointer; margin-bottom:4px;' }, [proofToggle, el('span', { textContent: '开启分片全读核验码（2 位短码，默认关闭）' })]),
+        el('div', {
+          className: 'mc-note',
+          style: 'margin-bottom:8px;',
+          textContent: '关闭时按顺序逐份读完直接写作，省去「整理验证码」耗时；开启后每片末尾附 2 位短码强制校验防漏读。',
+        }),
         folderPathInput,
         st.folder && (st.folder.cloudWarning || st.folder.cloudSyncWarning)
           ? el('div', { className: 'mc-note danger', style: 'margin-top:6px;', textContent: st.folder.cloudWarning || st.folder.cloudSyncWarning })

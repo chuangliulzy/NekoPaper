@@ -741,7 +741,7 @@ export class TavernAdapter {
   /**
    * Build the exact BootstrapData shape expected by NekoPaper's dist/ui/index.html.
    */
-  buildBootstrapPayload() {
+  buildBootstrapPayload(options = {}) {
     this._ensureInit();
     const { userPersonas: _omitPersonas, ...config } = this.storage.getConfig();
     const cardSummaries = this.storage.listCardSummaries();
@@ -778,6 +778,9 @@ export class TavernAdapter {
     const activeDisplayRegexScripts = this.core
       .resolveRegexScripts(globalScripts, activePresetObj, activeCardObj)
       .filter((r) => !r.disabled && !this.core.isRegexSection(r) && (r.markdownOnly || !r.promptOnly));
+    const displayRegexHash = textHash(JSON.stringify(activeDisplayRegexScripts));
+    const skipDisplayRegex =
+      Boolean(options.knownDisplayRegexHash) && options.knownDisplayRegexHash === displayRegexHash;
 
     const observed = this.getStoryRevision(config);
 
@@ -885,7 +888,8 @@ export class TavernAdapter {
       globalRegexScripts: globalScripts.map(summarizeRegexScript),
       globalRegexRevision: textHash(JSON.stringify(globalScripts)),
       globalHelperScripts: activeHelpers.slice(0, globalHelpers.length).map(summarizeHelperScript),
-      activeDisplayRegexScripts,
+      activeDisplayRegexScripts: skipDisplayRegex ? undefined : activeDisplayRegexScripts,
+      displayRegexHash,
       lorebooks: lorebooks.map((b) => ({
         id: b.id,
         name: b.name,
@@ -1352,7 +1356,9 @@ export class TavernAdapter {
           ) {
             return ok({ storyUnchanged: true });
           }
-          return ok(this.buildBootstrapPayload());
+          return ok(this.buildBootstrapPayload({
+            knownDisplayRegexHash: typeof params.knownDisplayRegexHash === 'string' ? params.knownDisplayRegexHash : '',
+          }));
         }
 
         case 'story_app_card_avatars': {

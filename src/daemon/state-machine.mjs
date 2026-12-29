@@ -153,6 +153,7 @@ export class ModeCStateMachine extends EventEmitter {
       folder: {
         enabled: false,
         path: '',
+        requireReadProof: false,
         lastExportedNonce: null,
         lastImportedNonce: null,
         lastVerifiedParts: null,

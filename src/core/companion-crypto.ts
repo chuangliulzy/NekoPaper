@@ -198,32 +198,113 @@ function chacha20Xor(key: Uint8Array, initialCounter: number, nonce: Uint8Array,
   return out;
 }
 
-const POLY1305_P = (1n << 130n) - 5n;
-const POLY1305_CLAMP = 0x0ffffffc0ffffffc0ffffffc0fffffffn;
-const MASK_128 = (1n << 128n) - 1n;
-
-function bytesToBigIntLE(bytes: Uint8Array, start: number, len: number): bigint {
-  let out = 0n;
-  for (let i = len - 1; i >= 0; i--) {
-    out = (out << 8n) | BigInt(bytes[start + i]);
-  }
-  return out;
-}
-
 function poly1305Mac(otk: Uint8Array, msg: Uint8Array): Uint8Array {
-  const r = bytesToBigIntLE(otk, 0, 16) & POLY1305_CLAMP;
-  const s = bytesToBigIntLE(otk, 16, 16);
-  let acc = 0n;
+  // Exact 10x13-bit (radix 2^13 = 8192) RFC 8439 Poly1305 — zero BigInt allocations, max product sum < 2^34 << 2^53.
+  const rb = new Uint8Array(16);
+  for (let i = 0; i < 16; i++) rb[i] = otk[i];
+  rb[3] &= 15;
+  rb[7] &= 15;
+  rb[11] &= 15;
+  rb[15] &= 15;
+  rb[4] &= 252;
+  rb[8] &= 252;
+  rb[12] &= 252;
+
+  const r = new Float64Array(10);
+  const r5 = new Float64Array(10);
+  for (let j = 0; j < 10; j++) {
+    const bit = j * 13;
+    const b = bit >>> 3;
+    const sh = bit & 7;
+    const v = ((rb[b] | ((rb[b + 1] || 0) << 8) | ((rb[b + 2] || 0) << 16)) >>> sh) & 0x1fff;
+    r[j] = v;
+    r5[j] = v * 5;
+  }
+
+  const h = new Float64Array(10);
+  const d = new Float64Array(10);
+  const block = new Uint8Array(17);
+
   for (let off = 0; off < msg.length; off += 16) {
     const len = Math.min(16, msg.length - off);
-    const n = bytesToBigIntLE(msg, off, len) + (1n << BigInt(len * 8));
-    acc = ((acc + n) * r) % POLY1305_P;
+    block.fill(0);
+    for (let i = 0; i < len; i++) block[i] = msg[off + i];
+    block[len] = 1;
+
+    for (let j = 0; j < 10; j++) {
+      const bit = j * 13;
+      const b = bit >>> 3;
+      const sh = bit & 7;
+      h[j] += ((block[b] | ((block[b + 1] || 0) << 8) | ((block[b + 2] || 0) << 16)) >>> sh) & 0x1fff;
+    }
+
+    for (let k = 0; k < 10; k++) {
+      let acc = 0;
+      for (let i = 0; i <= k; i++) acc += h[i] * r[k - i];
+      for (let i = k + 1; i < 10; i++) acc += h[i] * r5[10 + k - i];
+      d[k] = acc;
+    }
+
+    let c = 0;
+    for (let i = 0; i < 10; i++) {
+      const v = d[i] + c;
+      h[i] = v & 0x1fff;
+      c = Math.floor(v / 8192);
+    }
+    const h0 = h[0] + c * 5;
+    h[0] = h0 & 0x1fff;
+    h[1] += Math.floor(h0 / 8192);
   }
-  let tagVal = (acc + s) & MASK_128;
+
+  // Final freeze (two carry passes, then constant-time conditional subtract of 2^130 - 5)
+  for (let pass = 0; pass < 2; pass++) {
+    let c = 0;
+    for (let i = 0; i < 10; i++) {
+      const v = h[i] + c;
+      h[i] = v & 0x1fff;
+      c = Math.floor(v / 8192);
+    }
+    const h0 = h[0] + c * 5;
+    h[0] = h0 & 0x1fff;
+    h[1] += Math.floor(h0 / 8192);
+  }
+
+  const g = new Float64Array(10);
+  let gc = 5;
+  for (let i = 0; i < 10; i++) {
+    const v = h[i] + gc;
+    g[i] = v & 0x1fff;
+    gc = v >>> 13;
+  }
+  const mask = gc ? 0x1fff : 0;
+  const nmask = mask ^ 0x1fff;
+  for (let i = 0; i < 10; i++) {
+    h[i] = (g[i] & mask) | (h[i] & nmask);
+  }
+
+  // Pack 10x13-bit limbs into 16 little-endian bytes
+  const hBytes = new Uint8Array(16);
+  let accBits = 0;
+  let accVal = 0;
+  let outIdx = 0;
+  for (let i = 0; i < 10 && outIdx < 16; i++) {
+    accVal |= h[i] << accBits;
+    accBits += 13;
+    while (accBits >= 8 && outIdx < 16) {
+      hBytes[outIdx++] = accVal & 0xff;
+      accVal >>>= 8;
+      accBits -= 8;
+    }
+  }
+  if (outIdx < 16) hBytes[outIdx] = accVal & 0xff;
+
+  // Add s (otk[16..31]) mod 2^128
   const tag = new Uint8Array(16);
+  let carry = 0;
   for (let i = 0; i < 16; i++) {
-    tag[i] = Number(tagVal & 0xffn);
-    tagVal >>= 8n;
+    const sum = hBytes[i] + otk[16 + i] + carry;
+    tag[i] = sum & 0xff;
+    carry = sum >>> 8;
   }
   return tag;
 }
@@ -369,14 +450,17 @@ export function deriveCompanionKeys(pairCode: string): { authKey: Uint8Array; en
   };
 }
 
-export function computeCompanionAuthProof(pairCode: string, challengeNonce: string): string {
-  const { authKey } = deriveCompanionKeys(pairCode);
+export function computeCompanionAuthProofWithKey(authKey: Uint8Array, challengeNonce: string): string {
   return bytesToHex(hmacSha256(authKey, TEXT_ENCODER.encode(challengeNonce)));
 }
 
-export function encryptCompanionJson(encKey: Uint8Array, value: unknown, aadText: string): string {
+export function computeCompanionAuthProof(pairCode: string, challengeNonce: string): string {
+  const { authKey } = deriveCompanionKeys(pairCode);
+  return computeCompanionAuthProofWithKey(authKey, challengeNonce);
+}
+
+export function encryptCompanionBytes(encKey: Uint8Array, plaintext: Uint8Array, aadText: string): string {
   const nonce = randomBytes12();
-  const plaintext = TEXT_ENCODER.encode(JSON.stringify(value));
   const aad = TEXT_ENCODER.encode(aadText);
   const { ciphertext, tag } = chacha20Poly1305Seal(encKey, nonce, plaintext, aad);
   const packed = new Uint8Array(12 + ciphertext.length + 16);
@@ -386,18 +470,30 @@ export function encryptCompanionJson(encKey: Uint8Array, value: unknown, aadText
   return bytesToBase64(packed);
 }
 
-export function decryptCompanionJson<T = unknown>(
+export function decryptCompanionBytes(
   encKey: Uint8Array,
   envelopeB64: string,
   aadText: string,
-): T | null {
+): Uint8Array | null {
   const packed = base64ToBytes(envelopeB64);
   if (!packed || packed.length < 28) return null;
   const nonce = packed.subarray(0, 12);
   const tag = packed.subarray(packed.length - 16);
   const ciphertext = packed.subarray(12, packed.length - 16);
   const aad = TEXT_ENCODER.encode(aadText);
-  const plain = chacha20Poly1305Open(encKey, nonce, ciphertext, tag, aad);
+  return chacha20Poly1305Open(encKey, nonce, ciphertext, tag, aad);
+}
+
+export function encryptCompanionJson(encKey: Uint8Array, value: unknown, aadText: string): string {
+  return encryptCompanionBytes(encKey, TEXT_ENCODER.encode(JSON.stringify(value)), aadText);
+}
+
+export function decryptCompanionJson<T = unknown>(
+  encKey: Uint8Array,
+  envelopeB64: string,
+  aadText: string,
+): T | null {
+  const plain = decryptCompanionBytes(encKey, envelopeB64, aadText);
   if (!plain) return null;
   try {
     return JSON.parse(TEXT_DECODER.decode(plain)) as T;

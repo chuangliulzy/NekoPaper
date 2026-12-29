@@ -187,9 +187,9 @@ test('buildSkillPackage desktop-optional variant includes flat folder protocol a
   assert.match(skillMd.content, /to_gemini\/turn_<turn_nonce>_part01\.md/);
   assert.match(skillMd.content, /parts_read/);
   assert.match(skillMd.content, /grep\/findstr/);
-  assert.match(folderRef.content, /全分片完整读取/);
+  assert.match(folderRef.content, /按顺序逐份完整读取/);
   assert.match(folderRef.content, /严禁跳读/);
-  assert.match(pkg.singleSkillMd, /全分片完整读取/);
+  assert.match(pkg.singleSkillMd, /按顺序逐份完整读取/);
   assert.match(pkg.singleSkillMd, /parts_read/);
 
   const outputRef = pkg.files.find((f) => f.path === 'references/output-contract.md');

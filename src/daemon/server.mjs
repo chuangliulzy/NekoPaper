@@ -152,7 +152,10 @@ export async function createModeCDaemon(overrides = {}) {
   const tavern = new TavernAdapter({ tavernDataDir: config.tavernDataDir });
   await tavern.init();
 
-  const folder = new FolderChannel({ canonicalDataDir: config.dataDir });
+  const folder = new FolderChannel({
+    canonicalDataDir: config.dataDir,
+    requireReadProof: Boolean(stateMachine.state.folder?.requireReadProof),
+  });
   const bridge = new BridgeClient({
     exePath: config.winBridgeExePath,
     selectorsPath: config.winBridgeSelectorsPath,
@@ -160,7 +163,11 @@ export async function createModeCDaemon(overrides = {}) {
 
   // Restore saved folder projection ONLY if previously enabled and path passes safety checks
   if (stateMachine.state.folder?.enabled && stateMachine.state.folder?.path) {
-    const res = folder.configure({ enabled: true, path: stateMachine.state.folder.path });
+    const res = folder.configure({
+      enabled: true,
+      path: stateMachine.state.folder.path,
+      requireReadProof: Boolean(stateMachine.state.folder?.requireReadProof),
+    });
     if (!res.ok) {
       stateMachine.updateFolderState({
         enabled: false,
@@ -648,7 +655,11 @@ export async function createModeCDaemon(overrides = {}) {
       if (!folder.enabled) {
         // Auto-mount the built-in isolated relay-folder if it exists so first click works smoothly
         const defaultRelay = path.join(PROJECT_ROOT, 'relay-folder');
-        const autoRes = folder.configure({ enabled: true, path: stateMachine.state.folder?.path || defaultRelay });
+        const autoRes = folder.configure({
+          enabled: true,
+          path: stateMachine.state.folder?.path || defaultRelay,
+          requireReadProof: Boolean(stateMachine.state.folder?.requireReadProof),
+        });
         if (autoRes.ok) {
           stateMachine.updateFolderState({ enabled: true, path: autoRes.path, lastError: null, cloudWarning: null });
         } else {
@@ -666,6 +677,7 @@ export async function createModeCDaemon(overrides = {}) {
         mode: effectiveMode,
         promptText: compiled.promptText,
         skillName: activeSkillName,
+        requireReadProof: Boolean(stateMachine.state.folder?.requireReadProof),
         meta: { cardName: compiled.cardName, floorIndex: compiled.floorIndex },
       });
       const bundleRelPath = written.bundleRelPath || pendingRelPath;
@@ -677,6 +689,10 @@ export async function createModeCDaemon(overrides = {}) {
       // Automatically send the SHORT 1-line trigger into Gemini Desktop if WinBridge is available
       let autoSent = false;
       let autoSendError = null;
+      let sendMode = null;
+      let bgPostMsgReason = null;
+      let bgUiaReason = null;
+      let stayedMinimized = null;
       let baselineCopyCount = 0;
       let targetHwnd = stateMachine.state.dock.targetHwnd;
       if (bridge.isExePresent()) {
@@ -714,23 +730,31 @@ export async function createModeCDaemon(overrides = {}) {
           }
         }
         autoSent = Boolean(sendRes.ok);
+        sendMode = sendRes?.sendMode || null;
+        bgPostMsgReason = sendRes?.bgPostMsgReason || null;
+        bgUiaReason = sendRes?.bgUiaReason || null;
+        stayedMinimized = typeof sendRes?.stayedMinimized === 'boolean' ? sendRes.stayedMinimized : null;
         if (!sendRes.ok) autoSendError = sendRes.error || null;
         else {
+          if (sendMode && !String(sendMode).startsWith('background-')) {
+            console.warn('[ModeC] send fell back from background:', { sendMode, bgPostMsgReason, bgUiaReason });
+          }
           if (typeof sendRes.copyCountBeforeSubmit === 'number' && Number.isFinite(sendRes.copyCountBeforeSubmit)) {
             baselineCopyCount = Math.max(baselineCopyCount, sendRes.copyCountBeforeSubmit);
           }
-          if (sendRes.skillChipTriggered === false) {
+          if (sendRes.skillChipTriggered === false && !String(sendMode || '').startsWith('background-')) {
             autoSendError = `未能自动选中 @${activeSkillName} 技能标签（请确认 Gemini 桌面端已上传并启用该 Skill）`;
           }
         }
       }
 
+      const modeHint = String(sendMode || '').startsWith('background-') ? '后台静默触发' : '触发';
       stateMachine.advanceStage(
         'waiting_reply',
         autoSent
           ? autoSendError
             ? `已发送，但 ${autoSendError}`
-            : `已触发 @${activeSkillName} 全读 ${writtenLabel}，等待 from_gemini/out_${turn.turnNonce}.md`
+            : `已${modeHint} @${activeSkillName} 全读 ${writtenLabel}，等待 from_gemini/out_${turn.turnNonce}.md`
           : autoSendError
             ? `未能自动发送到 Gemini 桌面端：${autoSendError}（已写入 ${writtenLabel}）`
             : `已写入 ${writtenLabel}，请发送短触发词（等待 out_${turn.turnNonce}.md）`,
@@ -744,6 +768,10 @@ export async function createModeCDaemon(overrides = {}) {
         turnNonce: turn.turnNonce,
         transport: 'desktop_folder',
         autoSent,
+        sendMode,
+        bgPostMsgReason,
+        bgUiaReason,
+        stayedMinimized,
         autoSendError,
         compiledPrompt: written.instruction,
         fullBundlePrompt: compiled.promptText,
@@ -781,6 +809,13 @@ export async function createModeCDaemon(overrides = {}) {
       if (typeof sendRes.copyCountBeforeSubmit === 'number' && Number.isFinite(sendRes.copyCountBeforeSubmit)) {
         baselineCopyCount = Math.max(baselineCopyCount, sendRes.copyCountBeforeSubmit);
       }
+      const sendMode = sendRes?.sendMode || null;
+      const bgPostMsgReason = sendRes?.bgPostMsgReason || null;
+      const bgUiaReason = sendRes?.bgUiaReason || null;
+      const stayedMinimized = typeof sendRes?.stayedMinimized === 'boolean' ? sendRes.stayedMinimized : null;
+      if (sendMode && !String(sendMode).startsWith('background-')) {
+        console.warn('[ModeC] send fell back from background:', { sendMode, bgPostMsgReason, bgUiaReason });
+      }
       stateMachine.advanceStage('waiting_reply', '已发送，正在自动监听 Gemini 桌面端生成完成并抓回回复');
       startAutoReadback({ turnNonce: turn.turnNonce, targetHwnd, baselineCopyCount, folderFallback: false });
       return {
@@ -788,6 +823,10 @@ export async function createModeCDaemon(overrides = {}) {
         status: 200,
         turnNonce: turn.turnNonce,
         transport: 'desktop_uia',
+        sendMode,
+        bgPostMsgReason,
+        bgUiaReason,
+        stayedMinimized,
         compiledPrompt: compiled.promptText,
         state: getFullState(),
       };
@@ -1204,11 +1243,25 @@ export async function createModeCDaemon(overrides = {}) {
 
     if (method === 'POST' && pathname === '/api/mode-c/folder/config') {
       const body = await readJsonBody(req);
-      const result = folder.configure({ enabled: Boolean(body.enabled), path: body.path });
-      const cloudCheck = body.path ? detectCloudSyncPath(String(body.path)) : { warning: null };
+      const nextEnabled = typeof body.enabled === 'boolean'
+        ? body.enabled
+        : Boolean(stateMachine.state.folder?.enabled);
+      const nextPath = body.path !== undefined
+        ? body.path
+        : (stateMachine.state.folder?.path || '');
+      const nextRequireProof = typeof body.requireReadProof === 'boolean'
+        ? body.requireReadProof
+        : Boolean(stateMachine.state.folder?.requireReadProof);
+      const result = folder.configure({
+        enabled: nextEnabled,
+        path: nextPath,
+        requireReadProof: nextRequireProof,
+      });
+      const cloudCheck = nextPath ? detectCloudSyncPath(String(nextPath)) : { warning: null };
       stateMachine.updateFolderState({
         enabled: result.enabled,
         path: result.path || '',
+        requireReadProof: nextRequireProof,
         lastError: result.error || null,
         cloudWarning: result.cloudWarning || cloudCheck.warning || null,
       });

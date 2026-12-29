@@ -11,8 +11,9 @@ import { buildPromptPaddingBlock } from './prompt-padding.mjs';
 
 const DEFAULT_POLL_INTERVAL_MS = 1200;
 const DEFAULT_SETTLE_MS = 350;
-const DEFAULT_MAX_PART_BYTES = 28 * 1024;
-const DEFAULT_MAX_PART_LINES = 400;
+const DEFAULT_MAX_PART_BYTES = 40 * 1024;
+const DEFAULT_MAX_PART_LINES = 650;
+const PROOF_CODE_LENGTH = 2;
 const PROOF_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const MAX_EXPECTED_PROOFS = 50;
 
@@ -32,10 +33,10 @@ function writeFileAtomic(filePath, content) {
   }
 }
 
-export function generateReadProofCode() {
-  const bytes = crypto.randomBytes(4);
+export function generateReadProofCode(len = PROOF_CODE_LENGTH) {
+  const bytes = crypto.randomBytes(len);
   let code = '';
-  for (let i = 0; i < 4; i++) {
+  for (let i = 0; i < len; i++) {
     code += PROOF_ALPHABET[bytes[i] % PROOF_ALPHABET.length];
   }
   return code;
@@ -127,6 +128,19 @@ export function splitContentIntoParts(fullText, { maxBytes = DEFAULT_MAX_PART_BY
     curBytes += curLines.length === 1 ? lineBytes : lineBytes + 1;
   }
   flush();
+
+  if (chunks.length >= 2) {
+    const tailBytes = Buffer.byteLength(chunks[chunks.length - 1], 'utf8');
+    const tinyTailThreshold = Math.min(4 * 1024, Math.floor(maxBytes * 0.12));
+    if (tailBytes < tinyTailThreshold) {
+      const merged = `${chunks[chunks.length - 2]}\n\n${chunks[chunks.length - 1]}`;
+      const hardMaxBytes = Math.min(44 * 1024, Math.floor(maxBytes * 1.1));
+      const hardMaxLines = Math.min(720, Math.floor(maxLines * 1.1));
+      if (Buffer.byteLength(merged, 'utf8') <= hardMaxBytes && merged.split('\n').length <= hardMaxLines) {
+        chunks.splice(chunks.length - 2, 2, merged);
+      }
+    }
+  }
 
   return chunks.length > 0 ? chunks : [normalized];
 }
@@ -251,6 +265,7 @@ export class FolderChannel extends EventEmitter {
       typeof options.maxPartLines === 'number' && options.maxPartLines >= 10
         ? Math.floor(options.maxPartLines)
         : DEFAULT_MAX_PART_LINES;
+    this.requireReadProof = Boolean(options.requireReadProof);
     this.enabled = false;
     this.mountedPath = '';
     this.pollTimer = null;
@@ -303,12 +318,21 @@ export class FolderChannel extends EventEmitter {
     };
   }
 
-  configure({ enabled, path: rawPath }) {
+  configure({ enabled, path: rawPath, requireReadProof }) {
+    if (typeof requireReadProof === 'boolean') {
+      this.requireReadProof = requireReadProof;
+    }
     this.stop();
     if (!enabled) {
       this.enabled = false;
       this.mountedPath = rawPath ? path.resolve(String(rawPath).trim()) : this.mountedPath;
-      return { ok: true, enabled: false, path: this.mountedPath, cloudWarning: null };
+      return {
+        ok: true,
+        enabled: false,
+        path: this.mountedPath,
+        requireReadProof: this.requireReadProof,
+        cloudWarning: null,
+      };
     }
 
     const check = this.validatePath(rawPath);
@@ -318,6 +342,7 @@ export class FolderChannel extends EventEmitter {
         ok: false,
         enabled: false,
         path: String(rawPath || ''),
+        requireReadProof: this.requireReadProof,
         error: check.error,
         cloudWarning: check.cloudWarning || null,
       };
@@ -336,8 +361,8 @@ export class FolderChannel extends EventEmitter {
         readmePath,
         [
           'Tavern-Gemini-Desktop 可选挂载目录协议（仅限 Gemini 桌面端 Task -> Connected folders）',
-          '1. 完整读取本轮全部输入分片: to_gemini/turn_<turn_nonce>_part01.md .. partNN.md（严禁跳读或用搜索抽取）',
-          '2. 收集每份分片末尾的 4 位核验码，按序写入回传文件头部 parts_read: "AAAA-BBBB-..."',
+          '1. 按顺序逐份完整读取本轮全部输入分片: to_gemini/turn_<turn_nonce>_part01.md .. partNN.md（不要并行或乱序读取，严禁跳读或用搜索抽取）',
+          '2. 若本轮分片末尾带有 2 位核验码，按序用 - 连接写入回传文件头部 parts_read: "AA-BB-..."；若无核验码则不要填写 parts_read',
           '3. 一次性写入不可变回传文件: from_gemini/out_<turn_nonce>.md（或 .json）',
           '4. 聊天窗口仅回复一行短回执: 已写入 out_<turn_nonce>.md',
           '5. 禁止删除或修改本目录内其他文件；历史轮次会被守护进程私下归档到挂载目录之外。',
@@ -351,6 +376,7 @@ export class FolderChannel extends EventEmitter {
       ok: true,
       enabled: true,
       path: this.mountedPath,
+      requireReadProof: this.requireReadProof,
       dirs,
       cloudWarning: null,
     };
@@ -358,12 +384,13 @@ export class FolderChannel extends EventEmitter {
 
   /**
    * Split and atomically write the compiled turn bundle into
-   * <mounted>/to_gemini/turn_<nonce>_part01.md .. partNN.md with per-part read proof tokens.
+   * <mounted>/to_gemini/turn_<nonce>_part01.md .. partNN.md (optional 2-char read proof tokens).
    */
-  writeTurnBundle({ turnNonce, mode = 'rp', promptText, meta = {}, skillName = '' }) {
+  writeTurnBundle({ turnNonce, mode = 'rp', promptText, meta = {}, skillName = '', requireReadProof }) {
     if (!this.enabled || !this.mountedPath) {
       throw new Error('桌面端文件夹投影通道未启用。');
     }
+    const enforceProof = typeof requireReadProof === 'boolean' ? requireReadProof : this.requireReadProof;
     const dirs = this.getSubdirs();
     fs.mkdirSync(dirs.toGemini, { recursive: true });
     const nowIso = new Date().toISOString();
@@ -388,26 +415,38 @@ export class FolderChannel extends EventEmitter {
       maxLines: this.maxPartLines,
     });
     const partCount = chunks.length;
-    const tokens = chunks.map(() => generateReadProofCode());
+    const tokens = enforceProof ? chunks.map(() => generateReadProofCode()) : [];
     const partFilenames = chunks.map(
       (_, idx) => `turn_${turnNonce}_part${String(idx + 1).padStart(2, '0')}.md`,
     );
     const partFiles = partFilenames.map((fn) => `to_gemini/${fn}`);
     const partPaths = partFilenames.map((fn) => path.join(dirs.toGemini, fn));
+    const lastPartTag = `part${String(partCount).padStart(2, '0')}`;
 
-    const receiptInstruction = [
-      '## 桌面端挂载目录回传协议（全分片强制核验 + 单次写入 + 一行回执）',
-      `- 本轮完整上下文已拆分为 **${partCount} 份**不可变分片：${partFiles.map((f) => `\`${f}\``).join('、')}。`,
-      `- **必须按顺序逐份完整读取全部 ${partCount} 份文件**（严禁跳读，严禁使用 grep/findstr/tail/head 或脚本抽取核验码）。`,
-      `- 每份文件最末尾都有一个本轮一次性 4 位核验码；写入 \`${expectedOutFile}\` 时，**必须在顶部 YAML frontmatter 回填 \`parts_read: "${tokens.map(() => 'XXXX').join('-')}"\`（替换为各分片真实核验码，用 \`-\` 按序连接）**。`,
-      `- 守护进程会做硬核验：漏读或核验码不匹配将被直接拒绝入库并打回补读。`,
-      `- 聊天窗口只需回复一行短回执：\`已写入 out_${turnNonce}.md\``,
-      '- 请勿删除、覆盖或修改目录中的其他文件。',
-    ].join('\n');
+    const receiptInstruction = enforceProof
+      ? [
+          '## 桌面端挂载目录回传协议（顺序全读 + 2 位核验码 + 单次写入）',
+          `- 本轮完整上下文已拆分为 **${partCount} 份**不可变分片：${partFiles.map((f) => `\`${f}\``).join('、')}。`,
+          `- **必须按 \`part01\` 至 \`${lastPartTag}\` 顺序逐份完整读取全部 ${partCount} 份文件**（不要并行或乱序读取，严禁跳读，严禁使用 grep/findstr/tail/head 或脚本抽取）。`,
+          `- 每份文件最末尾都有一个本轮一次性 2 位核验码；写入 \`${expectedOutFile}\` 时，**必须在顶部 YAML frontmatter 回填 \`parts_read: "${tokens.map(() => 'XX').join('-')}"\`（替换为各分片真实核验码，用 \`-\` 按序连接）**。`,
+          '- 守护进程会做硬核验：漏读或核验码不匹配将被直接拒绝入库并打回补读。',
+          `- 聊天窗口只需回复一行短回执：\`已写入 out_${turnNonce}.md\``,
+          '- 请勿删除、覆盖或修改目录中的其他文件。',
+        ].join('\n')
+      : [
+          '## 桌面端挂载目录回传协议（顺序全读 + 单次写入）',
+          `- 本轮完整上下文已拆分为 **${partCount} 份**不可变分片：${partFiles.map((f) => `\`${f}\``).join('、')}。`,
+          `- **必须按 \`part01\` 至 \`${lastPartTag}\` 顺序逐份完整读取全部 ${partCount} 份文件**（不要并行或乱序读取，严禁跳读，严禁使用 grep/findstr/tail/head 或脚本抽取）。`,
+          `- 本轮未启用核验码，无需寻找、填写或编造 \`parts_read\`，顺序读完全部分片后直接创作并一次性写入 \`${expectedOutFile}\`（顶部仅保留 \`turn_nonce: "${turnNonce}"\` 即可）。`,
+          `- 聊天窗口只需回复一行短回执：\`已写入 out_${turnNonce}.md\``,
+          '- 请勿删除、覆盖或修改目录中的其他文件。',
+        ].join('\n');
 
     for (let i = 0; i < partCount; i++) {
       const k = i + 1;
-      const footer = `\n\n---\n本分片（第 ${k}/${partCount} 份）完整内容结束，核验码：${tokens[i]}\n`;
+      const footer = enforceProof
+        ? `\n\n---\n本分片（第 ${k}/${partCount} 份）完整内容结束，核验码：${tokens[i]}\n`
+        : `\n\n---\n本分片（第 ${k}/${partCount} 份）完整内容结束。\n`;
       let content;
       if (i === 0) {
         const frontmatterLines = [
@@ -447,7 +486,8 @@ export class FolderChannel extends EventEmitter {
       `created_at: "${nowIso}"`,
       `expected_reply_file: "${expectedOutFile}"`,
       `total_parts: ${partCount}`,
-      `read_proof_tokens: "${tokens.join('-')}"`,
+      `read_proof_enabled: ${enforceProof}`,
+      ...(enforceProof ? [`read_proof_tokens: "${tokens.join('-')}"`] : []),
       'part_files:',
       ...partFiles.map((f) => `  - "${f}"`),
       ...(cleanSkill ? [`skill: "${cleanSkill}"`] : []),
@@ -464,19 +504,23 @@ export class FolderChannel extends EventEmitter {
     ];
     writeFileAtomic(path.join(dirs.archive, `sent_${turnNonce}.md`), archiveBundleLines.join('\n'));
 
-    // Store proof expectations (bounded LRU-style eviction)
-    this.expectedProofs.set(turnNonce, {
-      tokens,
-      partFiles,
-      partCount,
-      expectedOutFile,
-      retryCount: 0,
-      createdAt: Date.now(),
-    });
-    while (this.expectedProofs.size > MAX_EXPECTED_PROOFS) {
-      const oldestKey = this.expectedProofs.keys().next().value;
-      if (!oldestKey) break;
-      this.expectedProofs.delete(oldestKey);
+    // Store proof expectations only when enforceProof is enabled
+    if (enforceProof) {
+      this.expectedProofs.set(turnNonce, {
+        tokens,
+        partFiles,
+        partCount,
+        expectedOutFile,
+        retryCount: 0,
+        createdAt: Date.now(),
+      });
+      while (this.expectedProofs.size > MAX_EXPECTED_PROOFS) {
+        const oldestKey = this.expectedProofs.keys().next().value;
+        if (!oldestKey) break;
+        this.expectedProofs.delete(oldestKey);
+      }
+    } else {
+      this.expectedProofs.delete(turnNonce);
     }
 
     // Rotate ALL older to_gemini/turn_*.md files (including legacy turn_bundle.md and previous parts)
@@ -499,10 +543,13 @@ export class FolderChannel extends EventEmitter {
     }
 
     const skillPrefix = cleanSkill ? `@${cleanSkill} ` : '';
-    const instruction =
-      partCount === 1
-        ? `${skillPrefix}请完整读取本轮输入文件 ${partFiles[0]}（turn_nonce: ${turnNonce}，严禁跳读或用搜索抽取），获取文末 4 位核验码填入输出文件顶部 parts_read，直接生成本轮完整回复并一次性写入 ${expectedOutFile}；聊天框只需回复一行：已写入 out_${turnNonce}.md`
-        : `${skillPrefix}请完整读取本轮全部 ${partCount} 份输入文件（${partFiles[0]} 至 ${partFiles[partCount - 1]}，缺一不可，turn_nonce: ${turnNonce}，严禁跳读或使用搜索/脚本抽取），收集每份文末 4 位核验码按序用 - 连接填入输出文件顶部 parts_read，直接生成本轮完整回复并一次性写入 ${expectedOutFile}；聊天框只需回复一行：已写入 out_${turnNonce}.md`;
+    const instruction = enforceProof
+      ? (partCount === 1
+          ? `${skillPrefix}请完整读取本轮输入文件 ${partFiles[0]}（turn_nonce: ${turnNonce}，严禁跳读或用搜索抽取），获取文末 2 位核验码填入输出文件顶部 parts_read，直接生成本轮完整回复并一次性写入 ${expectedOutFile}；聊天框只需回复一行：已写入 out_${turnNonce}.md`
+          : `${skillPrefix}请按顺序逐份完整读取本轮全部 ${partCount} 份输入文件（${partFiles[0]} 至 ${partFiles[partCount - 1]}，不要并行或乱序读取，缺一不可，turn_nonce: ${turnNonce}，严禁跳读或使用搜索/脚本抽取），收集每份文末 2 位核验码按序用 - 连接填入输出文件顶部 parts_read，直接生成本轮完整回复并一次性写入 ${expectedOutFile}；聊天框只需回复一行：已写入 out_${turnNonce}.md`)
+      : (partCount === 1
+          ? `${skillPrefix}请完整读取本轮输入文件 ${partFiles[0]}（turn_nonce: ${turnNonce}，严禁跳读或用搜索抽取），直接生成本轮完整回复并一次性写入 ${expectedOutFile}；聊天框只需回复一行：已写入 out_${turnNonce}.md`
+          : `${skillPrefix}请按顺序逐份完整读取本轮全部 ${partCount} 份输入文件（${partFiles[0]} 至 ${partFiles[partCount - 1]}，不要并行或乱序读取，缺一不可，turn_nonce: ${turnNonce}，严禁跳读或使用搜索/脚本抽取），直接生成本轮完整回复并一次性写入 ${expectedOutFile}；聊天框只需回复一行：已写入 out_${turnNonce}.md`);
 
     this.emit('exported', {
       turnNonce,
@@ -511,6 +558,7 @@ export class FolderChannel extends EventEmitter {
       partPaths,
       partFiles,
       partCount,
+      requireReadProof: enforceProof,
       expectedOutFile,
       createdAt: nowIso,
     });
@@ -520,6 +568,7 @@ export class FolderChannel extends EventEmitter {
       partPaths,
       partFiles,
       partCount,
+      requireReadProof: enforceProof,
       readProofTokens: tokens,
       expectedOutFile,
       instruction,
@@ -588,7 +637,7 @@ export class FolderChannel extends EventEmitter {
     const skillPrefix = cleanSkill ? `@${cleanSkill} ` : '';
     const instruction =
       `${skillPrefix}上一份回复未通过全读核验，缺失以下分片核验码：${missingDesc}。` +
-      `请立即完整读取缺失分片（严禁跳读或用搜索抽取），收集本轮全部 ${expected.partCount} 份分片文末的 4 位核验码按序用 - 连接填入顶部 parts_read，` +
+      `请立即按顺序逐份完整读取缺失分片（不要并行或乱序读取，严禁跳读或用搜索抽取），收集本轮全部 ${expected.partCount} 份分片文末的 2 位核验码按序用 - 连接填入顶部 parts_read，` +
       `并将完整回复写入新文件 ${retryOutFile}（保留 turn_nonce: "${turnNonce}"）；聊天框只需回复一行：已写入 out_${turnNonce}_r${retryAttempt}.md`;
     return { retryAttempt, retryOutFile, instruction };
   }

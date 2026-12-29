@@ -447,6 +447,7 @@ interface BootstrapData {
   globalRegexRevision?: string;
   globalHelperScripts?: Array<HelperScriptSummary & { id: string; contentHash: string }>;
   activeDisplayRegexScripts?: RegexScript[];
+  displayRegexHash?: string;
   imBridgeStatus?: ImBridgeStatusSummary;
   companionWebStatus?: CompanionWebStatusSummary;
   analyzerStatus?: AnalyzerStatusSummary;
@@ -527,6 +528,10 @@ export function AppView() {
   const extSettingsDirtyBeforeReadyRef = useRef<boolean>(false);
   const extSettingsSaveTimerRef = useRef<number | null>(null);
   const companionPendingIdRef = useRef<string | null>(null);
+  const lastDisplayRegexHashRef = useRef<string>('');
+  const companionSyncInFlightRef = useRef<boolean>(false);
+  const companionSyncQueuedRef = useRef<boolean>(false);
+  const companionConnectFnRef = useRef<(() => Promise<void>) | null>(null);
   const floorStatCacheRef = useRef<Map<string, Map<string, Record<string, unknown>>>>(new Map());
   const scopedVarsRef = useRef<SandboxScopedVariables>({
     chat: {},
@@ -1047,39 +1052,58 @@ export function AppView() {
           return;
         }
         if (ev.type === 'revision') {
-          void callAppTool(client, 'story_app_bootstrap', {})
-            .then((res) => {
-              if (appRef.current !== client) return;
-              const sc = res?.structuredContent as BootstrapData | undefined;
-              if (sc && sc.config) {
-                setData((prev) => ({
-                  ...sc,
-                  activeDisplayRegexScripts: sc.activeDisplayRegexScripts ?? prev?.activeDisplayRegexScripts,
-                  cards: sc.cards.map((c) => {
-                    const old = prev?.cards.find((x) => x.id === c.id);
-                    return {
-                      ...c,
-                      avatarDataUrl: c.avatarDataUrl ?? (c.id === sc.config.activeCardId ? old?.avatarDataUrl : undefined),
-                      embeddedLorebookEntries: c.embeddedLorebookEntries ?? old?.embeddedLorebookEntries,
-                    };
-                  }),
-                }));
-                const latestTurn = sc.storyTurns?.[sc.storyTurns.length - 1];
-                const latestId = latestTurn?.turnId ?? null;
-                if (imPendingRef.current) {
-                  if (latestId && latestId !== pendingBaseLastTurnIdRef.current) {
-                    companionPendingIdRef.current = null;
-                    setPendingSend(null);
-                    setStatusMsg(`已同步第 #${latestTurn.index} 楼与最新状态`);
-                  } else if (!latestId && pendingBaseLastTurnIdRef.current) {
-                    // Switched to an empty slot or cleared history on desktop
-                    companionPendingIdRef.current = null;
-                    setPendingSend(null);
+          if (companionSyncInFlightRef.current) {
+            companionSyncQueuedRef.current = true;
+            return;
+          }
+          const runSync = () => {
+            companionSyncInFlightRef.current = true;
+            companionSyncQueuedRef.current = false;
+            const knownHash = lastDisplayRegexHashRef.current || undefined;
+            void callAppTool(client, 'story_app_bootstrap', knownHash ? { knownDisplayRegexHash: knownHash } : {})
+              .then((res) => {
+                if (appRef.current !== client) return;
+                const sc = res?.structuredContent as BootstrapData | undefined;
+                if (sc && sc.config) {
+                  if (sc.displayRegexHash) {
+                    lastDisplayRegexHashRef.current = sc.displayRegexHash;
+                  }
+                  setData((prev) => ({
+                    ...sc,
+                    activeDisplayRegexScripts: sc.activeDisplayRegexScripts ?? prev?.activeDisplayRegexScripts,
+                    cards: sc.cards.map((c) => {
+                      const old = prev?.cards.find((x) => x.id === c.id);
+                      return {
+                        ...c,
+                        avatarDataUrl: c.avatarDataUrl ?? (c.id === sc.config.activeCardId ? old?.avatarDataUrl : undefined),
+                        embeddedLorebookEntries: c.embeddedLorebookEntries ?? old?.embeddedLorebookEntries,
+                      };
+                    }),
+                  }));
+                  const latestTurn = sc.storyTurns?.[sc.storyTurns.length - 1];
+                  const latestId = latestTurn?.turnId ?? null;
+                  if (imPendingRef.current) {
+                    if (latestId && latestId !== pendingBaseLastTurnIdRef.current) {
+                      companionPendingIdRef.current = null;
+                      setPendingSend(null);
+                      setStatusMsg(`已同步第 #${latestTurn.index} 楼与最新状态`);
+                    } else if (!latestId && pendingBaseLastTurnIdRef.current) {
+                      // Switched to an empty slot or cleared history on desktop
+                      companionPendingIdRef.current = null;
+                      setPendingSend(null);
+                    }
                   }
                 }
-              }
-            })
-            .catch(() => undefined);
+              })
+              .catch(() => undefined)
+              .finally(() => {
+                companionSyncInFlightRef.current = false;
+                if (companionSyncQueuedRef.current && appRef.current === client) {
+                  runSync();
+                }
+              });
+          };
+          runSync();
         }
       };
 
@@ -1087,11 +1111,21 @@ export function AppView() {
         if (appRef.current !== client) return;
         setCompanionNeedsPair(false);
         setCompanionPairError('');
-        await client.connect();
+        setStatusMsg('正在同步电脑端剧情与状态...');
+        let boot = await callTool('story_app_bootstrap', {});
+        if (!boot && appRef.current === client) {
+          setStatusMsg('首次连接波动，正在自动重试...');
+          await new Promise((r) => window.setTimeout(r, 800));
+          if (appRef.current !== client) return;
+          boot = await callTool('story_app_bootstrap', {});
+        }
         if (appRef.current !== client) return;
-        await callTool('story_app_bootstrap', {});
-        if (appRef.current === client) setStatusMsg('已连接电脑 · 端到端加密');
+        await client.connect();
+        if (appRef.current === client && boot) {
+          setStatusMsg('已连接电脑 · 端到端加密');
+        }
       };
+      companionConnectFnRef.current = startAuthenticated;
 
       const hashCode = consumeHashPairCode();
       if (hashCode) {
@@ -1539,6 +1573,9 @@ export function AppView() {
       if (sc && sc.config) {
         if (name === 'story_app_bootstrap' || name === 'story_app_replace_worldbook' || name === 'story_app_save_worldinfo' || name.includes('lorebook') || name.startsWith('story_app_import_') || name.startsWith('story_app_delete_')) {
           worldbookCacheRef.current.clear();
+        }
+        if (sc.displayRegexHash) {
+          lastDisplayRegexHashRef.current = sc.displayRegexHash;
         }
         setData(sc);
         if (name === 'story_app_bootstrap') {
@@ -3725,10 +3762,34 @@ export function AppView() {
   if (!data || data.panelPreview) {
     return (
       <div className="app-shell" data-theme={data?.config.uiTheme === 'warm-ink' ? 'warm-ink' : 'muji-white'}>
-        <div className="card-box">
-          <strong>{activeCard?.name || 'TavernInAGY'}</strong>
+        <div className="card-box" style={{ gap: 10 }}>
+          <strong>{activeCard?.name || 'NekoPaper'}</strong>
           <div className="muted">{statusMsg}</div>
-          {data?.panelPreview && <button className="btn" onClick={() => void callTool('story_app_bootstrap', {})}>刷新</button>}
+          <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+            <button
+              className="btn btn-primary"
+              onClick={() => {
+                if (companionMode && companionConnectFnRef.current) {
+                  void companionConnectFnRef.current();
+                } else {
+                  void callTool('story_app_bootstrap', {});
+                }
+              }}
+            >
+              重试连接
+            </button>
+            {companionMode && (
+              <button
+                className="btn"
+                onClick={() => {
+                  setCompanionPairError('');
+                  setCompanionNeedsPair(true);
+                }}
+              >
+                重新配对
+              </button>
+            )}
+          </div>
         </div>
       </div>
     );
@@ -4681,6 +4742,20 @@ export function AppView() {
                   }
                 }}
               />
+              {companionMode && pendingSend && (
+                <button
+                  type="button"
+                  className="btn composer-tool-btn"
+                  style={{ flexShrink: 0 }}
+                  onClick={() => {
+                    companionPendingIdRef.current = null;
+                    setPendingSend(null);
+                    setStatusMsg('已取消等待，可继续发送');
+                  }}
+                >
+                  取消
+                </button>
+              )}
               <button
                 id="send_but"
                 className="btn btn-primary composer-send"
