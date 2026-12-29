@@ -35,18 +35,17 @@
 ### 1. 为什么用 `Skills` 注入常驻提示词？（Gems 暂停后的更优解）
 由于 Google 官方暂停了 Gems 功能，**Skills** 成为了 Gemini 桌面端最自然、最稳定的特殊提示词注入载体。  
 在架构分工上，NekoPaper 将提示词清晰地切分为**静 / 动两层**：
-- **静态底盘进 Skill**：核心写作守则、输出结构契约（正文 / 选项 / 记忆摘要 / MVU 更新）以及挂载目录读写协议，只需上传一次 `generated-skills/tavern-rp-writer/` 即可稳定常驻；
-- **动态上下文走 `turn_bundle.md`**：每轮都会调整开关的角色卡设定、超大风格预设、实时触发的世界书词条与近期对话窗口，由本地守护进程按需编译写入，**不塞进 Skill 重复吃 Token，也不用每次改预设就重传 Skill**。
+- **静态底盘进 Skill**：核心写作守则、输出结构契约（正文 / 选项 / 记忆摘要 / MVU 更新）以及自适应挂载目录读写协议，只需上传一次 `generated-skills/tavern-rp-writer/` 即可稳定常驻；**导出全程绝不混入任何个人角色卡摘要**，切换角色卡或开关全读核验码都**无需**重复上传 Skill；
+- **动态上下文走顺序分片 `to_gemini/turn_<nonce>_part01..NN.md`**：每轮都会调整开关的角色卡设定、超大风格预设、实时触发的世界书词条与近期对话窗口，由本地守护进程按无截断上限（`≤ 40 KB / ≤ 650 行`）编译写入，**不塞进 Skill 重复吃 Token，也不用每次改预设就重传 Skill**。
 
 ### 2. 为什么走本地文件读写，而不是传统的 PG 反代？
-相比搭建或接入各种正统 PG 反代方案，通过 `Connected folders` 在本机完成 `to_gemini/turn_bundle.md` → `from_gemini/out_<nonce>.md` 的文件读写协作，带来了三个肉眼可见的优势：
+相比搭建或接入各种正统 PG 反代方案，通过 `Connected folders` 在本机完成 `to_gemini/turn_<nonce>_part01..NN.md` → `from_gemini/out_<nonce>.md` 的文件读写协作，带来了三个肉眼可见的优势：
 - **近乎零延迟的收发体验**：上下文打包与结果落盘全部发生在本地文件系统，彻底绕开了传统 PG 反代带来的额外网络跳转、中间层转换与转发排队延迟；
 - **直连最原生、最根本的 Gemini 模型**：不经过第三方中转封装，原汁原味体验桌面端原生模型能力；
 - **充分释放 Gemini 桌面端的使用额度**：无需额外维护反代通道或消耗外部高价 API，稳稳用上桌面端充沛的原生额度。
 
-### 3. 意料之外的惊喜：`Task` 模式的多步调用与自动续读
-实际使用中，我收获了一个非常惊喜的发现——**在 `Task` 模式下，哪怕单次读取 `turn_bundle.md` 遇到截断，`Task` 任务也能自主触发再次读取，把剩下的内容一路续读到文件末尾。**  
-借助 `Task` 模式这种原生的多步工具调用能力，极大缓解了传统 PG 模式下“单次一次性输入/输出受限”所引发的反复截断与多次重发的问题。
+### 3. 顺序无截断分片 + `Task` 模式多步调用
+由于 Gemini Desktop 单次读文件存在约 `800 行 / 46 KB` 的读取上限，NekoPaper 会将每轮完整上下文按 **`≤ 40 KB / ≤ 650 行`** 自动切分为严格按时间线排布的顺序分片（`part01..partNN`，自动合并 `< 4 KB` 碎尾片），要求模型按序逐份完整读取，并提供**可选的 2 位短核验码开关**（默认关闭以省去「整理验证码」思考耗时）。配合 `Task` 模式的原生多步工具调用能力，彻底告别传统模式下反复截断与多次重发的问题。
 
 ### 4. 全栈自包含的轻量化独立架构
 NekoPaper 采用单仓库自包含设计，内置独立 React 前端源码（`src/ui/`）、单文件构建流程（`npm run build:ui`）、核心运行时（`vendor/tavern-dist/`）以及 C# 编写的 Windows 原生窗口桥接器（`bin/gemini-win-bridge.exe`）。界面与管线均围绕 Gemini Desktop 桌面端协作场景精简设计，结构清晰，开箱即用且便于二次开发。
@@ -57,7 +56,7 @@ NekoPaper 采用单仓库自包含设计，内置独立 React 前端源码（`sr
 | :--- | :--- | :--- |
 | **模型链路** | 需经过反代/网关转发，存在额外中转延迟 | **直连原生 Gemini 桌面端**，本地文件收发几乎零延迟 |
 | **常驻提示词注入** | 依赖每次全量拼装或已暂停的 Gems | **Skills 一次上传稳定常驻** + 动态设定每轮按需编译 |
-| **截断与重发** | 受单次一次性输入/输出受限影响，容易反复截断并多次重发 | **`Task` 模式多步调用支持自主续读**，大幅缓解反复截断与重发问题 |
+| **截断与重发** | 受单次一次性输入/输出受限影响，容易反复截断并多次重发 | **`≤ 40 KB / ≤ 650 行` 顺序无截断分片** + `Task` 多步调用（可选 2 位核验码硬兜底） |
 | **额度与维护成本** | 易受反代稳定性、风控与额外额度限制 | **充分利用 Gemini 桌面端充沛原生额度**，零反代维护 |
 | **本地隐私与资产管理** | 依赖外部代理服务或散落脚本 | **主数据完全留在本地 `data/`**，挂载目录与主库物理隔离 |
 
@@ -79,9 +78,9 @@ NekoPaper 采用单仓库自包含设计，内置独立 React 前端源码（`sr
 
 | 目录 | 写入方 | 约束与保障 |
 | :--- | :--- | :--- |
-| `relay-folder/to_gemini/` | NekoPaper 守护进程 | 先写临时文件再 `rename` **原子落盘** `turn_bundle.md`，头部自带 YAML `turn_nonce` |
-| `relay-folder/from_gemini/` | Gemini Desktop (`Task`) | 每轮一次性写入全新不可变文件 `out_<nonce>.md` 并回写 `turn_nonce`；聊天框仅回一行极简回执，不刷屏 |
-| `relay-folder/archive/` | NekoPaper 守护进程 | 校验 `turn_nonce` 幂等入库后自动移入归档，**全程零删除**，随时可追溯原始回包 |
+| `relay-folder/to_gemini/` | NekoPaper 守护进程 | 先写临时文件再 `rename` **原子落盘**顺序分片 `turn_<nonce>_part01..NN.md`（`≤ 40 KB / ≤ 650 行`，自动合并 `< 4 KB` 碎尾片；可选 2 位短核验码，默认关闭）；每轮开始自动将旧分片轮转出挂载目录 |
+| `relay-folder/from_gemini/` | Gemini Desktop (`Task`) | 每轮一次性写入全新不可变文件 `out_<nonce>.md`（开启核验码并触发补读重试时写 `out_<nonce>_r1.md`）；守护进程带 **`350ms` 写入稳定检查**，防止文件尚在落盘时被提前读走；聊天框仅回一行极简回执 |
+| `data/relay-archive/`（挂载目录外） | NekoPaper 守护进程 | 校验 `turn_nonce`（及可选 `parts_read`）幂等入库后，将历史输入/输出私下归档到挂载目录**之外**，**全程零删除**，同时保持 `relay-folder/` 极简轻快，避免 Windows 11 24H2+ `Connected folders` 句柄抖动 |
 
 > [!NOTE]
 > 守护进程在配置挂载路径时会自动校验并拦截两类高危路径：**① 包含或位于主数据目录 `data/` 内的路径**（防止误改主库）；**② OneDrive / Google Drive / iCloud / Dropbox / 坚果云等云同步目录**（防止云盘异步文件锁破坏原子写入与 `turn_nonce` 校验）。
@@ -93,17 +92,18 @@ NekoPaper 采用单仓库自包含设计，内置独立 React 前端源码（`sr
 | 维度 | 能力亮点 |
 | :--- | :--- |
 | **全栈自包含架构** | 单仓库集成 React 前端、SillyTavern 核心运行时与 Windows 原生窗口桥接，独立运行与构建 |
-| **MUJI 暖米白纸感窗口** | 独立配置目录的 Chrome `--app` 窗口 + `#f5f2eb` 中性暖纸主题 + Win32 DWM 标题栏同步着色；启动自动磁吸贴靠 Gemini 桌面端 |
-| **SillyTavern 全栈兼容** | V2/V3 PNG & JSON 角色卡（含原地无损更新）、MB 级超大预设分片导入、外部与**内嵌世界书**单条编辑、三层正则、QuickJS WASM EJS、MVU（含 Zod）、`TavernHelper` 与 CSP 安全前端美化 `iframe` 沙箱 |
-| **精准上下文与长程续航** | `scanLorebooks()` 尊重 `scanDepth` / `tokenBudget`；滑动窗口近期楼层 + 早期全量 `<memory_summary>`；内置标签保护型文本预处理与轻量排版校准填充；长会话一键生成「新窗续写引导包」 |
-| **开箱即用 Skill 体系** | 仓库内置可上传的 `generated-skills/tavern-rp-writer/`（及单文件兜底版 `tavern-rp-writer-single/SKILL.md`），支持面板一键重新导出与内容哈希漂移检测 |
-| **局域网手机伴侣 PWA** | 支持同局域网扫码 / 8 位配对码直连，ChaCha20-Poly1305 端到端加密，手机浏览器即可沉浸阅读与发话续写 |
-| **工程级可靠性保障** | WAL 崩溃恢复状态机、`turn_nonce` 幂等去重、零删除归档、滚动状态快照、冲突全局热键提醒、`RP / OOC` 双模式闸门 |
+| **无印手账白独立窗口** | 默认 **`muji-white`（无印手账白）** 纸感主题，独立配置目录的 Chrome / Edge `--app` 窗口（严禁误吸日常浏览窗口）+ Win32 DWM 标题栏着色 + 自动磁吸对齐 Gemini 桌面端 |
+| **静默后台触发输入** | Gemini **最小化**时走 `background-uia-minimized`（`ValuePattern` + `ScrollItemPattern` + `InvokePattern`），**零弹窗、零抢焦点、零剪贴板/鼠标改动**；非最小化在后台时走 `no-raise` 保持 Z-order 不上浮；自动处理闲置页面刷新恢复 |
+| **SillyTavern 全栈兼容** | V2/V3 PNG & JSON 角色卡（含原地无损更新）、MB 级超大预设分片导入、外部与**内嵌世界书**单条编辑、三层正则、QuickJS WASM EJS、MVU（含 Zod）、`TavernHelper`（严格过滤已禁用脚本）与 CSP 安全前端美化 `iframe` 沙箱 |
+| **顺序分片与长程续航** | `≤ 40 KB / ≤ 650 行` 顺序无截断分片 + 可选 2 位短核验码开关（默认关闭）；`scanLorebooks()` 尊重 `scanDepth` / `tokenBudget`；滑动窗口近期楼层 + 早期全量 `<memory_summary>`；长会话一键生成「新窗续写引导包」 |
+| **自适应纯净 Skill 体系** | 仓库内置可上传的 `generated-skills/tavern-rp-writer/`（及单文件兜底版 `tavern-rp-writer-single/SKILL.md`）；**永不混入个人角色卡摘要**，按本轮分片是否带核验码自适应切换 |
+| **极速局域网手机伴侣 PWA** | 同局域网扫码 / 8 位配对码直连，**Gzip-Before-Encrypt** ChaCha20-Poly1305 端到端加密（原生 OpenSSL + 10×13-bit 浏览器 Poly1305）、ETag `304` 缓存与增量脚本哈希省略 |
+| **工程级可靠性保障** | WAL 崩溃恢复状态机、`turn_nonce` 幂等去重、外部零删除归档、`350ms` 写入稳定检查、滚动状态快照、`RP / OOC` 双模式闸门 |
 
-### 📖 1. MUJI 暖米白纸感独立桌面窗口
-- **专注阅读体验**：基于独立配置目录的 Chrome `--app` 窗口（自动回退 Edge），应用暖米白中性主题（`#f5f2eb`）并结合 Win32 DWM 同步着色标题栏，整体呈现克制柔和的纸面观感。
-- **自动磁吸贴靠**：`npm start` 启动后自动识别 Gemini Desktop 窗口位置并磁吸贴靠在侧边，便于一边沉浸阅读一边观察 Task 执行进度。
-- **精细排版与多人设**：自由调节页面缩放、正文字号、行距与版心宽度；支持新建与一键切换多玩家人设（Personas），从下一轮生效且不改动历史楼层。
+### 📖 1. 无印手账白独立窗口与静默后台触发
+- **开箱即纸感**：默认采用 **`muji-white`（无印手账白）** 首帧主题，基于独立配置目录的 Chrome `--app` 窗口（自动回退 Edge，并严格过滤日常 Chrome/Edge 标签页窗口，永不误吸），启动禁用扩展同步弹窗并结合 Win32 DWM 同步着色标题栏。
+- **真正安静的后台发送**：将 Gemini 桌面端保持**最小化**时，原生桥接会通过 `ValuePattern.SetValue` + `ScrollItemPattern.ScrollIntoView()` + `InvokePattern` 直接在后台完成写入与发送，**不弹出窗口、不抢焦点、不碰剪贴板与鼠标**；非最小化处于其他窗口后方时也会临时启用 `no-raise` 保护保持 Z-order 不上浮。
+- **自动磁吸与精细排版**：`npm start` 启动后自动识别 Gemini Desktop 窗口位置并磁吸贴靠在侧边；自由调节页面缩放、正文字号、行距与版心宽度，支持新建与一键切换多玩家人设（Personas）。
 
 ### 🃏 2. SillyTavern 生态深度兼容
 - **角色卡库与多周目存档**：导入标准 PNG（V2/V3）与 JSON 角色卡，支持原地无损更新卡面、设定与内嵌世界书并保留全部周目存档；支持导入 SillyTavern 标准 JSONL 聊天记录。
@@ -115,13 +115,15 @@ NekoPaper 采用单仓库自包含设计，内置独立 React 前端源码（`sr
 - **内置保护型预处理**：默认启用保护 Markdown 代码块及 `<update>` / `<style>` / `<script>` 等结构标签的文本预处理与轻量排版校准填充，开箱即用。
 - **会话健康度与平滑换窗**：内置实时 Token 估算（默认阈值 `120,000`）与脏状态检测（回滚、编辑或切卡后自动提示），需要开启新对话时一键生成「新窗续写引导包」（附带 `@tavern-rp-writer`、完整角色设定与全量早期摘要），无缝续写不丢剧情。
 
-### 📱 4. 局域网手机伴侣 PWA
+### 📱 4. 极速局域网手机伴侣 PWA
 - 在面板「设置 → 外部连接」中开启后，同一局域网下的手机扫码或输入 8 位配对码即可在浏览器中沉浸阅读正文、浏览角色卡/世界书/预设并直接发话续写。
-- 通信全程采用 **ChaCha20-Poly1305 端到端加密**，守护进程在后台自动轮询拉取移动端消息并触发发送，实现桌面与移动端的顺畅接力。
+- 通信全程采用 **Gzip-Before-Encrypt** 的 **ChaCha20-Poly1305 端到端加密**（服务端原生 OpenSSL、浏览器端无 `BigInt` 10×13-bit 精确 Poly1305），移除阻塞字体加载、支持 ETag `304` 缓存与正则脚本哈希增量省略，首屏与翻页响应大幅提速。
+- 守护进程自动从异常残骸状态复位并轮询拉取移动端消息触发发送；请求内置超时重试与内联取消按钮，实现桌面与移动端的顺畅接力。
 
-### 🛡️ 5. 数据隔离与运行可靠性
-- **主库隔离与云盘防护**：通信挂载目录与本地主数据目录（`data/`）强制物理隔离，并自动拦截常见云同步目录，防止误改主库或云盘文件锁干扰。
-- **崩溃自愈与幂等归档**：发送管线配备 WAL（预写日志）异常恢复、`turn_nonce` 幂等防重复入库、长回复等待窗口以及 `.backups/` 滚动状态快照，保障多周目存档稳健可靠。
+### 🛡️ 5. 数据隔离、可选全读核验与运行可靠性
+- **主库隔离与外部归档**：通信挂载目录与本地主数据目录（`data/`）强制物理隔离，历史分片与回复归档至挂载目录外的 `data/relay-archive/`，并自动拦截常见云同步目录。
+- **可选 2 位全读核验码开关**：在「⋯ → 传输与挂载目录」中可随时切换 **`开启分片全读核验码（2 位短码，默认关闭）`**。关闭时彻底省去「整理验证码」思考耗时；开启后每片末尾附 2 位短核验码，漏读时自动打回补读一次（`out_<nonce>_r1.md`）并提供人工「仍采用 / 补读重试」横幅。
+- **崩溃自愈与防误触发**：发送管线配备 WAL（预写日志）异常恢复、`turn_nonce` 幂等防重复入库、`350ms` 写入稳定检查、闲置页面刷新检测、防剪贴板回读死循环与 `.backups/` 滚动快照；前后端全链路严格过滤已禁用的助手脚本，杜绝透明遮罩误挡顶栏。
 
 ---
 
@@ -157,19 +159,21 @@ npm start
 - **兜底（单文件上传）**：如果拖拽文件夹时遇到校验波动，直接上传 **`generated-skills/tavern-rp-writer-single/SKILL.md`** 单个文件即可。
 
 > [!IMPORTANT]
-> Gemini Desktop 的 **Upload skill** 接收的是**文件夹**或**单个 `SKILL.md` 文件**，**不要**直接上传 `.zip` 压缩包。后续你在 NekoPaper 右上角「Skill」面板里调整过选项或角色摘要后，点 **「导出文件夹（推荐）」** 重新覆盖上传即可。
+> Gemini Desktop 的 **Upload skill** 接收的是**文件夹**或**单个 `SKILL.md` 文件**，**不要**直接上传 `.zip` 压缩包。后续仅在你在 NekoPaper 右上角「Skill」面板里调整过写作预设时才需要点 **「导出文件夹（推荐）」** 重新覆盖上传；**切换角色卡或在「传输与挂载目录」抽屉开关核验码均无需重新上传 Skill**。
 
 #### 第 4 步：挂载通信目录并开始演绎
 1. 仓库已预置好空的 **`relay-folder/`** 目录结构（内含 `to_gemini/`、`from_gemini/`、`archive/`），无需手动新建。你可以在 NekoPaper 面板的 **「⋯ → 传输与目录」** 中点 **「复制路径」** 一键复制本机 `relay-folder/` 绝对路径（确保仓库位于纯本地磁盘，而非 OneDrive 等云盘同步目录内）。
-2. 在 Gemini Desktop 切换到 **`Task`** 模式，打开 **`Connected folders`**，直接粘贴路径或选中项目根目录下的 **`relay-folder/`** 完成挂载。
-3. 在 NekoPaper 面板导入你的角色卡、预设与世界书，在输入框发话后，NekoPaper 会自动打包 `turn_bundle.md` 并通过原生桥接触发 `@tavern-rp-writer`，几秒后沉浸正文就会自动回传落盘并渲染在纸面阅读器中。
+2. 在 Gemini Desktop 切换到 **`Task`** 模式，打开 **`Connected folders`**，直接粘贴路径或选中项目根目录下的 **`relay-folder/`** 完成挂载。**建议将 Gemini 桌面端保持最小化**，发送触发词时即可全程后台静默完成、完全不弹窗。
+3. 在 NekoPaper 面板导入你的角色卡、预设与世界书，在输入框发话后，NekoPaper 会自动将上下文按 `≤ 40 KB / ≤ 650 行` 顺序分片写入 `to_gemini/turn_<nonce>_part01..NN.md`，并通过原生桥接静默触发 `@tavern-rp-writer`；回包落盘后自动校验入库并渲染在纸面阅读器中。
 
 ---
 
 ## 🧰 常用脚本
 
 ```powershell
-npm start                # 启动守护进程 + 打开暖米白窗口 + 自动磁吸对齐 Gemini
+npm start                # 启动守护进程 + 打开无印手账白窗口（优先 Chrome，自动回退 Edge）+ 自动磁吸
+npm start -- --edge      # 显式指定用 Microsoft Edge 独立窗口启动
+npm start -- --chrome    # 显式指定用 Google Chrome 独立窗口启动
 npm run daemon           # 仅启动后台守护进程
 npm run build:ui         # 编译 React 前端 src/ui/ → dist/ui/index.html
 npm test                 # 运行全量单元测试（node --test tests/*.test.mjs）
