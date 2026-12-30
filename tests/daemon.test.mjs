@@ -7,6 +7,7 @@ import { detectCloudSyncPath, resolveIsolatedDataDir, TAVERN_IN_AGY_ROOT } from 
 import { ModeCStateMachine } from '../src/daemon/state-machine.mjs';
 import { FolderChannel, parseReplyEnvelope, splitContentIntoParts } from '../src/daemon/folder-channel.mjs';
 import { createModeCDaemon, injectModeCIntoHtml } from '../src/daemon/server.mjs';
+import { TavernAdapter } from '../src/daemon/tavern-adapter.mjs';
 import {
   isRegularBrowserWindowTitle,
   isStandaloneCompanionWindow,
@@ -1670,6 +1671,350 @@ test('companion-web removes blocking Google Fonts, supports ETag 304 caching, an
     }
   } finally {
     await cw.stop();
+    cleanup(root);
+  }
+});
+
+test('regex RPCs support index/targetId/revision/pagination and atomic batch toggling across global, preset, and card scopes', async () => {
+  const root = makeTempDir('tavern-regex-batch-test-');
+  const daemon = await createModeCDaemon({
+    dataDir: path.join(root, 'data'),
+    port: 0,
+    token: 'regex-batch-token',
+    winBridgeExePath: path.join(root, 'missing-bridge.exe'),
+  });
+  const started = await daemon.start();
+  try {
+    const rpc = async (action, params = {}) => {
+      const res = await fetch(`${started.url}/api/rpc`, {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer regex-batch-token',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ action, params }),
+      });
+      return res.json();
+    };
+
+    // Seed preset & card
+    const cardRes = await rpc('story_app_import_card', {
+      json: JSON.stringify({
+        spec: 'chara_card_v2',
+        data: {
+          name: '测试卡正则',
+          description: 'desc',
+          first_mes: 'hello',
+          extensions: {
+            regex_scripts: [
+              { id: 'c-sec', scriptName: '=== 卡内分组 ===', findRegex: '', replaceString: '', disabled: false, markdownOnly: true, promptOnly: false },
+              { id: 'c-r1', scriptName: '卡内 HTML 美化', findRegex: '/foo/g', replaceString: '<div style="color:red">bar</div>', disabled: false, markdownOnly: true, promptOnly: false },
+              { id: 'c-r2', scriptName: '卡内注入清洗', findRegex: '/baz/g', replaceString: '', disabled: false, markdownOnly: false, promptOnly: true },
+            ],
+          },
+        },
+      }),
+    });
+    assert.ok(!cardRes.isError);
+    const cardId = cardRes.structuredContent.config.activeCardId;
+
+    const presetRes = await rpc('story_app_import_preset', {
+      name: '测试预设正则',
+      json: JSON.stringify({
+        prompts: [{ identifier: 'p1', name: 'P1', role: 'system', content: 'rule', enabled: true }],
+        prompt_order: [{ character_id: 100001, order: [{ identifier: 'p1', enabled: true }] }],
+        extensions: {
+          regex_scripts: [
+            { id: 'p-r1', scriptName: '预设显示规则', findRegex: '/aaa/g', replaceString: 'AAA', disabled: false, markdownOnly: true, promptOnly: false },
+          ],
+        },
+      }),
+    });
+    assert.ok(!presetRes.isError);
+    const presetId = presetRes.structuredContent.config.activePresetId;
+
+    const gImp = await rpc('story_app_import_regex', {
+      scope: 'global',
+      mode: 'replace',
+      json: JSON.stringify([
+        { id: 'g-r1', scriptName: '全局规则1', findRegex: '/ggg/g', replaceString: 'GGG', disabled: false, markdownOnly: true, promptOnly: false },
+      ]),
+    });
+    assert.ok(!gImp.isError);
+
+    const boot = (await rpc('story_app_bootstrap')).structuredContent;
+    const gRule = boot.globalRegexScripts[0];
+    assert.equal(gRule.index, 0);
+    assert.equal(gRule.isSectionHeader, false);
+    const activeCard = boot.cards.find((c) => c.id === cardId);
+    assert.equal(activeCard.regexScripts[0].index, 0);
+    assert.equal(activeCard.regexScripts[0].isSectionHeader, true);
+    assert.equal(activeCard.regexScripts[1].index, 1);
+    assert.ok(boot.htmlTemplatesHash.length > 0);
+    const initDisplayHash = boot.displayRegexHash;
+
+    // Paginated get + edit by index & targetId
+    const page = await rpc('story_app_get_regex', {
+      scope: 'card',
+      targetId: cardId,
+      revision: activeCard.regexRevision,
+      index: 1,
+      offset: 0,
+    });
+    assert.ok(!page.isError);
+    assert.equal(page.structuredContent.next, null);
+    assert.equal(JSON.parse(page.structuredContent.chunk).scriptName, '卡内 HTML 美化');
+
+    const edited = await rpc('story_app_edit_regex', {
+      scope: 'card',
+      targetId: cardId,
+      revision: activeCard.regexRevision,
+      index: 1,
+      patch: JSON.stringify({ scriptName: '卡内 HTML 美化 v2' }),
+    });
+    assert.ok(!edited.isError);
+    const afterEditCard = edited.structuredContent.cards.find((c) => c.id === cardId);
+    assert.equal(afterEditCard.regexScripts[1].scriptName, '卡内 HTML 美化 v2');
+
+    // Stale revision rejected
+    const staleRes = await rpc('story_app_manage_regex', {
+      scope: 'card',
+      targetId: cardId,
+      revision: 'stale-rev',
+      action: 'toggle',
+      index: 1,
+      disabled: true,
+    });
+    assert.equal(staleRes.isError, true);
+
+    // Single toggle via index + disabled
+    const toggledOne = await rpc('story_app_manage_regex', {
+      scope: 'preset',
+      targetId: presetId,
+      revision: edited.structuredContent.presets.find((p) => p.id === presetId).regexRevision,
+      action: 'toggle',
+      index: 0,
+      disabled: true,
+    });
+    assert.ok(!toggledOne.isError);
+    assert.equal(toggledOne.structuredContent.presets.find((p) => p.id === presetId).regexScripts[0].disabled, true);
+
+    // Batch toggle ONLY card scope OFF -> skips section header, leaves global ON
+    const batchCardOff = await rpc('story_app_batch_toggle_regex', {
+      scope: 'card',
+      targetId: cardId,
+      disabled: true,
+    });
+    assert.ok(!batchCardOff.isError);
+    const cardAfterBatch = batchCardOff.structuredContent.cards.find((c) => c.id === cardId);
+    assert.equal(cardAfterBatch.regexScripts[0].disabled, false, 'Section header must be skipped');
+    assert.equal(cardAfterBatch.regexScripts[1].disabled, true);
+    assert.equal(cardAfterBatch.regexScripts[2].disabled, true);
+    assert.equal(batchCardOff.structuredContent.globalRegexScripts[0].disabled, false);
+    assert.equal(batchCardOff.structuredContent.htmlTemplatesHash, '', 'HTML template hash must clear when disabled');
+    assert.notEqual(batchCardOff.structuredContent.displayRegexHash, initDisplayHash);
+
+    // Batch toggle ALL ON -> restores global + preset + card non-section rules in one call
+    const batchAllOn = await rpc('story_app_batch_toggle_regex', {
+      scope: 'all',
+      disabled: false,
+    });
+    assert.ok(!batchAllOn.isError);
+    assert.equal(batchAllOn.structuredContent.globalRegexScripts[0].disabled, false);
+    assert.equal(batchAllOn.structuredContent.presets.find((p) => p.id === presetId).regexScripts[0].disabled, false);
+    assert.equal(batchAllOn.structuredContent.cards.find((c) => c.id === cardId).regexScripts[1].disabled, false);
+    assert.equal(batchAllOn.structuredContent.cards.find((c) => c.id === cardId).regexScripts[2].disabled, false);
+    assert.ok(batchAllOn.structuredContent.htmlTemplatesHash.length > 0);
+  } finally {
+    await daemon.stop();
+    cleanup(root);
+  }
+});
+
+test('MVU stat_data is strictly bound per character card and chat slot across switches, slots, greetings, rollbacks, startup healing, and reset', async () => {
+  const root = makeTempDir('tavern-mvu-card-bind-test-');
+  const dataDir = path.join(root, 'data');
+  const daemon = await createModeCDaemon({
+    dataDir,
+    port: 0,
+    token: 'mvu-bind-token',
+    winBridgeExePath: path.join(root, 'missing-bridge.exe'),
+  });
+  const started = await daemon.start();
+  try {
+    const rpc = async (action, params = {}) => {
+      const res = await fetch(`${started.url}/api/rpc`, {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer mvu-bind-token',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ action, params }),
+      });
+      return res.json();
+    };
+
+    // 1. Import Card A (MVU) with embedded [InitVar] and alternate greeting containing <update>
+    const cardARes = await rpc('story_app_import_card', {
+      json: JSON.stringify({
+        spec: 'chara_card_v2',
+        data: {
+          name: '测试MVU卡',
+          description: 'MVU card',
+          first_mes: '欢迎来到学院。',
+          alternate_greetings: ["欢迎。<update>_.set('world.place', '图书馆');</update>"],
+          character_book: {
+            name: 'MVU内嵌书',
+            entries: [
+              {
+                id: 1,
+                keys: [],
+                comment: '[InitVar]',
+                enabled: false,
+                content: '```json\n{ "hp": 100, "world": { "place": "学院" } }\n```',
+              },
+            ],
+          },
+        },
+      }),
+    });
+    assert.ok(!cardARes.isError);
+    const cardAId = cardARes.structuredContent.config.activeCardId;
+    assert.equal(cardARes.structuredContent.statData.hp, 100);
+    assert.equal(cardARes.structuredContent.statData.world.place, '学院');
+
+    // 2. Greeting switch on 0-turn Card A re-initializes statData
+    const greet1 = await rpc('story_app_select_greeting', { index: 1 });
+    assert.ok(!greet1.isError);
+    assert.equal(greet1.structuredContent.statData.world.place, '图书馆');
+    const greet0 = await rpc('story_app_select_greeting', { index: 0 });
+    assert.ok(!greet0.isError);
+    assert.equal(greet0.structuredContent.statData.world.place, '学院');
+
+    // 3. Persist a 0-turn helper edit on Card A
+    const edit0 = await rpc('story_app_set_stat_data', {
+      statData: { hp: 88, world: { place: '宿舍' } },
+      expected: { cardId: cardAId, chatSlot: 'default', turnId: null, greetingIndex: 0 },
+      receiptOnly: true,
+    });
+    assert.ok(!edit0.isError);
+    assert.equal(edit0.structuredContent.statData.hp, 88);
+
+    // 4. Import Card B (Non-MVU) -> statData must immediately become {} and prompt must not leak Card A
+    const cardBRes = await rpc('story_app_import_card', {
+      json: JSON.stringify({
+        spec: 'chara_card_v2',
+        data: {
+          name: '普通无MVU卡',
+          description: 'Plain card without MVU',
+          first_mes: '你好，我是普通角色。',
+        },
+      }),
+    });
+    assert.ok(!cardBRes.isError);
+    const cardBId = cardBRes.structuredContent.config.activeCardId;
+    assert.deepEqual(cardBRes.structuredContent.statData, {});
+    const promptB = daemon.tavern.prepareCompiledTurn({ userInput: '你好', turnNonce: 'tn_b1' }).promptText;
+    assert.equal(promptB.includes('当前状态变量（MVU 快照）'), false);
+    assert.equal(promptB.includes('宿舍'), false);
+
+    // 5. Stale write carrying Card A's expected.cardId while Card B is active MUST be rejected
+    const staleWrite = await rpc('story_app_set_stat_data', {
+      statData: { hp: 1, world: { place: '污染' } },
+      expected: { cardId: cardAId, chatSlot: 'default', turnId: null, greetingIndex: 0 },
+      receiptOnly: true,
+    });
+    assert.equal(staleWrite.isError, true);
+    const bootBAfterStale = await rpc('story_app_bootstrap', {});
+    assert.deepEqual(bootBAfterStale.structuredContent.statData, {});
+
+    // 6. Switch back to Card A -> 0-turn edit (hp: 88, place: '宿舍') is preserved
+    const backToA0 = await rpc('story_app_update_config', { activeCardId: cardAId });
+    assert.ok(!backToA0.isError);
+    assert.equal(backToA0.structuredContent.statData.hp, 88);
+    assert.equal(backToA0.structuredContent.statData.world.place, '宿舍');
+
+    // 7. Commit Turn #1 on Card A updating hp -> 55
+    const commitA1 = daemon.tavern.commitReply({
+      userInput: '进入战斗',
+      replyText: "你躲过了攻击。<update>_.set('hp', 55);</update>",
+      turnNonce: 'tn_a1',
+    });
+    assert.equal(commitA1.ok, true);
+    assert.equal(commitA1.statData.hp, 55);
+
+    // 8. Switch Card A -> Card B ({}) -> Card A (55)
+    const toB1 = await rpc('story_app_update_config', { activeCardId: cardBId });
+    assert.deepEqual(toB1.structuredContent.statData, {});
+    const toA1 = await rpc('story_app_update_config', { activeCardId: cardAId });
+    assert.equal(toA1.structuredContent.statData.hp, 55);
+
+    // 9. New chat slot resets to [InitVar]; switch back restores 55; delete removes new slot only
+    const newSlotRes = await rpc('story_app_new_chat_slot', {});
+    assert.ok(!newSlotRes.isError);
+    const newSlotId = newSlotRes.structuredContent.activeChatSlot;
+    assert.notEqual(newSlotId, 'default');
+    assert.equal(newSlotRes.structuredContent.statData.hp, 100);
+    assert.equal(newSlotRes.structuredContent.statData.world.place, '学院');
+
+    const backDef = await rpc('story_app_switch_chat_slot', { slotId: 'default' });
+    assert.equal(backDef.structuredContent.statData.hp, 55);
+
+    await rpc('story_app_switch_chat_slot', { slotId: newSlotId });
+    const delNew = await rpc('story_app_delete_chat_slot', { slotId: newSlotId });
+    assert.ok(!delNew.isError);
+    assert.equal(delNew.structuredContent.activeChatSlot, 'default');
+    assert.equal(delNew.structuredContent.statData.hp, 55);
+    assert.equal(
+      delNew.structuredContent.chatSlots.some((s) => s.slotId === newSlotId),
+      false,
+    );
+
+    // 10. Roll back Turn #1 on Card A -> resets back to [InitVar] (hp: 100)
+    const rolledA = await rpc('story_app_rollback_turn', { keepCount: 0 });
+    assert.ok(!rolledA.isError);
+    assert.equal(rolledA.structuredContent.statData.hp, 100);
+    assert.equal(rolledA.structuredContent.statData.world.place, '学院');
+
+    // 11. Startup self-healing + story_app_reset_stat_data clearing pre-fix contaminated turn
+    await rpc('story_app_update_config', { activeCardId: cardBId });
+    const sessionPath = path.join(daemon.tavern.tavernDataDir, 'sessions', 'default.json');
+    const staleSession = JSON.parse(fs.readFileSync(sessionPath, 'utf8'));
+    staleSession.statData = { leaked: 1 };
+    delete staleSession.statDataStoryKey;
+    fs.writeFileSync(sessionPath, JSON.stringify(staleSession, null, 2), 'utf8');
+
+    // Fresh adapter init() self-heals non-contaminated 0-turn Card B back to {}
+    const freshAdapter = new TavernAdapter({ tavernDataDir: daemon.tavern.tavernDataDir });
+    await freshAdapter.init();
+    const healedBoot = freshAdapter.buildBootstrapPayload();
+    assert.deepEqual(healedBoot.statData, {});
+
+    // Now simulate a pre-fix contaminated Turn #1 on Card B
+    const commitB1 = daemon.tavern.commitReply({
+      userInput: '开局',
+      replyText: '普通开局回复。',
+      turnNonce: 'tn_b_contam',
+    });
+    assert.equal(commitB1.ok, true);
+    const storyKeyB = daemon.tavern.getActiveStoryKey();
+    const turnsB = daemon.tavern.storyLog.readTurns(storyKeyB);
+    turnsB[0].statData = { leaked: 1 };
+    daemon.tavern.storyLog.replaceTurns(storyKeyB, turnsB);
+    const contamSession = daemon.tavern.storage.getSession('default');
+    contamSession.statData = { leaked: 1 };
+    daemon.tavern.storage.saveSession(contamSession);
+
+    const resetB = await rpc('story_app_reset_stat_data', { mode: 'reinit' });
+    assert.ok(!resetB.isError);
+    assert.deepEqual(resetB.structuredContent.statData, {});
+
+    // Switching Card B -> Card A -> Card B must NOT resurrect { leaked: 1 } (statDataReplaced: true)
+    await rpc('story_app_update_config', { activeCardId: cardAId });
+    const backToB = await rpc('story_app_update_config', { activeCardId: cardBId });
+    assert.deepEqual(backToB.structuredContent.statData, {});
+  } finally {
+    await daemon.stop();
     cleanup(root);
   }
 });

@@ -89,6 +89,9 @@ async function loadCoreModules() {
     estimateContextTokens: storyLogMod.estimateContextTokens,
     applyMvuUpdates: mvuMod.applyMvuUpdates,
     computeMvuBlockSignature: mvuMod.computeMvuBlockSignature,
+    extractInitVarFromLorebooks: mvuMod.extractInitVarFromLorebooks,
+    extractInitVarFromText: mvuMod.extractInitVarFromText,
+    mergeInitVarDefaults: mvuMod.mergeInitVarDefaults,
     readableMvuData: mvuDataMod.readableMvuData,
     applyRegexScripts: regexMod.applyRegexScripts,
     closeDanglingCotTags: regexMod.closeDanglingCotTags,
@@ -137,6 +140,7 @@ async function loadCoreModules() {
     isChunkedRequestEnvelope: chunkerMod.isChunkedRequestEnvelope,
     McpRequestReassembler: chunkerMod.McpRequestReassembler,
     createDefaultConfig: typesMod.createDefaultConfig,
+    createDefaultState: typesMod.createDefaultState,
     resolveTableDatabaseConfig: typesMod.resolveTableDatabaseConfig,
     resolvePeriodicAnalyzerConfig: typesMod.resolvePeriodicAnalyzerConfig,
     resolveCompanionWebConfig: typesMod.resolveCompanionWebConfig,
@@ -152,8 +156,9 @@ function getCore() {
   return cachedCorePromise;
 }
 
-function summarizeRegexScript(r) {
+function summarizeRegexScript(r, index, isSection = false) {
   return {
+    index,
     id: r.id,
     scriptName: r.scriptName,
     disabled: Boolean(r.disabled),
@@ -161,8 +166,9 @@ function summarizeRegexScript(r) {
     promptOnly: Boolean(r.promptOnly),
     runOnEdit: Boolean(r.runOnEdit),
     placement: r.placement,
-    minDepth: r.minDepth,
-    maxDepth: r.maxDepth,
+    minDepth: r.minDepth ?? null,
+    maxDepth: r.maxDepth ?? null,
+    isSectionHeader: Boolean(isSection),
   };
 }
 
@@ -373,6 +379,7 @@ export class TavernAdapter {
     this.storage = new this.core.TavernStorage(this.tavernDataDir);
     this.storyLog = new this.core.StoryLogStore(this.tavernDataDir);
     this.requestReassembler = new this.core.McpRequestReassembler();
+    this._ensureSessionSynced();
     return this;
   }
 
@@ -451,6 +458,7 @@ export class TavernAdapter {
       }
     }
     this._resetStorageInstance();
+    this._syncSessionToStoryKey(this.storage.getConfig());
 
     return {
       ok: true,
@@ -480,9 +488,138 @@ export class TavernAdapter {
       key: storyKey,
       floorCount: turns.length,
       revision: textHash(
-        `${storyKey}:${turns.length}:${lastTurn?.turnId ?? ''}:${lastTurn?.narrative?.length ?? 0}:${session.state?.updatedAt ?? ''}:${config.activeCardId ?? ''}:${config.activePresetId ?? ''}`,
+        `${storyKey}:${turns.length}:${lastTurn?.turnId ?? ''}:${lastTurn?.narrative?.length ?? 0}:${session.state?.updatedAt ?? ''}:${session.storyContextEpoch ?? 0}:${config.activeCardId ?? ''}:${config.activePresetId ?? ''}`,
       ),
     };
+  }
+
+  _collectExtraLorebooksForStory(config, card, storyKey) {
+    const seen = new Set();
+    if (card?.embeddedLorebook?.id) seen.add(card.embeddedLorebook.id);
+    const books = [];
+    const pushBookById = (id) => {
+      if (!id || seen.has(id)) return;
+      const book = this.storage.getLorebook(id);
+      if (book?.entries?.length) {
+        seen.add(book.id);
+        books.push(book);
+      }
+    };
+    const boundWorldName = typeof card?.customExtensions?.world === 'string'
+      ? card.customExtensions.world.trim()
+      : '';
+    if (boundWorldName) {
+      const summaries = this.storage.listLorebookSummaries();
+      const matched = summaries.find((b) => b.id === boundWorldName || b.name === boundWorldName);
+      if (matched) pushBookById(matched.id);
+    }
+    const chatBookId = config.chatLorebookIdsByStoryKey?.[storyKey];
+    if (chatBookId) pushBookById(chatBookId);
+    for (const id of config.activeLorebookIds || []) {
+      pushBookById(id);
+    }
+    return books;
+  }
+
+  _resolveCardBaseInitVar(card, userName, greetingIndex = 0, extraLorebooks = []) {
+    const books = [...(card.embeddedLorebook ? [card.embeddedLorebook] : []), ...extraLorebooks];
+    const fromBooks = this.core.extractInitVarFromLorebooks(books, userName, card.name);
+    const allGreetings = [card.firstMessage, ...(card.alternateGreetings ?? [])];
+    const clamped = Math.max(0, Math.min(Math.max(0, allGreetings.length - 1), greetingIndex));
+    const selectedGreeting = allGreetings[clamped] ?? '';
+    const fromGreeting = selectedGreeting
+      ? this.core.extractInitVarFromText(selectedGreeting, userName, card.name)
+      : null;
+    const base =
+      fromBooks && fromGreeting
+        ? this.core.mergeInitVarDefaults(fromBooks, fromGreeting)
+        : (fromBooks ?? fromGreeting ?? {});
+    return { base, selectedGreeting };
+  }
+
+  _initCardMvuIfEmpty(card, userName, greetingIndex = 0, extraLorebooks = []) {
+    const { base, selectedGreeting } = this._resolveCardBaseInitVar(
+      card,
+      userName,
+      greetingIndex,
+      extraLorebooks,
+    );
+    return this.core.applyMvuUpdates(base, selectedGreeting, { userName, charName: card.name }).statData;
+  }
+
+  _syncSessionToStoryKey(
+    config = this.storage.getConfig(),
+    storyKey = this.getActiveStoryKey(config),
+    options = {},
+  ) {
+    const session = this.storage.getSession(DEFAULT_SESSION_ID);
+    const turns = this.storyLog.readTurns(storyKey);
+    if (options.clearOpeningCache && session.openingStatDataByStoryKey && storyKey in session.openingStatDataByStoryKey) {
+      delete session.openingStatDataByStoryKey[storyKey];
+    }
+    const lastTurn = turns[turns.length - 1];
+    const lastState = [...turns].reverse().find((t) => t.statsSnapshot)?.statsSnapshot;
+    const lastTurnWithStat = [...turns]
+      .reverse()
+      .find((t) => t.statData && (t.statDataReplaced || Object.keys(t.statData).length > 0));
+
+    if (lastTurnWithStat?.statData) {
+      session.statData = lastTurnWithStat.statData;
+      if (config.activeCardId && !lastTurnWithStat.statDataReplaced) {
+        const card = this.storage.getCard(config.activeCardId);
+        if (card) {
+          const greetingIdx = config.activeGreetingIndices?.[storyKey] ?? 0;
+          const extraLorebooks = this._collectExtraLorebooksForStory(config, card, storyKey);
+          const { base } = this._resolveCardBaseInitVar(card, config.userName || 'User', greetingIdx, extraLorebooks);
+          if (Object.keys(base).some((k) => !(k in (session.statData ?? {})))) {
+            session.statData = this.core.mergeInitVarDefaults(base, session.statData ?? {});
+          }
+        }
+      }
+    } else if (config.activeCardId) {
+      const card = this.storage.getCard(config.activeCardId);
+      const allGreetingsLen = card ? 1 + (card.alternateGreetings?.length ?? 0) : 1;
+      const greetingIdx = Math.max(
+        0,
+        Math.min(Math.max(0, allGreetingsLen - 1), config.activeGreetingIndices?.[storyKey] ?? 0),
+      );
+      const cachedOpening =
+        !options.clearOpeningCache && turns.length === 0
+          ? session.openingStatDataByStoryKey?.[storyKey]
+          : undefined;
+      if (
+        cachedOpening &&
+        cachedOpening.greetingIndex === greetingIdx &&
+        cachedOpening.statData &&
+        typeof cachedOpening.statData === 'object'
+      ) {
+        session.statData = cachedOpening.statData;
+      } else if (card) {
+        const extraLorebooks = this._collectExtraLorebooksForStory(config, card, storyKey);
+        session.statData = this._initCardMvuIfEmpty(card, config.userName || 'User', greetingIdx, extraLorebooks);
+      } else {
+        session.statData = {};
+      }
+    } else {
+      session.statData = {};
+    }
+
+    session.statDataStoryKey = storyKey;
+    session.state = { ...this.core.createDefaultState(), ...(lastState || {}) };
+    session.latestOptions = lastTurn?.options ?? [];
+    session.turnCount = turns.length;
+    session.storyContextEpoch = (session.storyContextEpoch ?? 0) + 1;
+    this.storage.saveSession(session);
+    return session;
+  }
+
+  _ensureSessionSynced(config = this.storage.getConfig()) {
+    const storyKey = this.getActiveStoryKey(config);
+    const session = this.storage.getSession(DEFAULT_SESSION_ID);
+    if (session.statDataStoryKey !== storyKey) {
+      return this._syncSessionToStoryKey(config, storyKey);
+    }
+    return session;
   }
 
   getActiveCard(config = this.storage.getConfig()) {
@@ -620,6 +757,66 @@ export class TavernAdapter {
     );
   }
 
+  _resolveRegexBucket(scope, params = {}) {
+    const s = scope || 'global';
+    if (s === 'global') {
+      const list = [...this.storage.getGlobalRegexScripts()];
+      return {
+        scope: 'global',
+        list,
+        revision: textHash(JSON.stringify(list)),
+        save: (next) => this.storage.saveGlobalRegexScripts(next),
+      };
+    }
+    if (s === 'preset') {
+      const key = params.targetId || params.presetId || params.targetName || 'in_use';
+      const preset = this._resolvePreset(key);
+      if (!preset) return null;
+      const list = [...(preset.regexScripts || [])];
+      return {
+        scope: 'preset',
+        target: preset,
+        list,
+        revision: textHash(JSON.stringify(list)),
+        save: (next) => {
+          preset.regexScripts = next;
+          this.storage.savePreset(preset);
+        },
+      };
+    }
+    const key = params.targetId || params.cardId || params.targetName || 'current';
+    const card = this._resolveCard(key);
+    if (!card) return null;
+    const list = [...(card.regexScripts || [])];
+    return {
+      scope: 'card',
+      target: card,
+      list,
+      revision: textHash(JSON.stringify(list)),
+      save: (next) => {
+        card.regexScripts = next;
+        this.storage.saveCard(card);
+      },
+    };
+  }
+
+  _resolveRegexIndex(list, params = {}) {
+    if (typeof params.index === 'number' && Number.isInteger(params.index) && params.index >= 0 && params.index < list.length) {
+      return params.index;
+    }
+    const idKey = params.id || params.regexId || params.regex?.id;
+    if (idKey) {
+      const byId = list.findIndex((r) => r.id === idKey);
+      if (byId >= 0) return byId;
+    }
+    const nameKey = params.name || params.scriptName;
+    if (nameKey) {
+      const byName = list.findIndex((r) => r.scriptName === nameKey);
+      if (byName >= 0) return byName;
+    }
+    return -1;
+  }
+
   _resolveHelperScriptIndex(scripts, { id, scriptId, index }, withIds) {
     const list = Array.isArray(scripts) ? scripts : [];
     const targetId =
@@ -749,7 +946,7 @@ export class TavernAdapter {
     const globalScripts = this.storage.getGlobalRegexScripts();
     const lorebooks = this.storage.listLorebookSummaries();
     const snapshots = this.storage.listSnapshots();
-    const session = this.storage.getSession(DEFAULT_SESSION_ID);
+    const session = this._ensureSessionSynced(config);
 
     const cardId = config.activeCardId || 'default';
     const configuredSlot = config.activeChatSlots?.[cardId] || 'default';
@@ -775,9 +972,14 @@ export class TavernAdapter {
       ...presetHelpers,
       ...(activeCardObj?.tavernHelperScripts ?? []),
     ]);
-    const activeDisplayRegexScripts = this.core
-      .resolveRegexScripts(globalScripts, activePresetObj, activeCardObj)
-      .filter((r) => !r.disabled && !this.core.isRegexSection(r) && (r.markdownOnly || !r.promptOnly));
+    const resolvedAllRegex = this.core.resolveRegexScripts(globalScripts, activePresetObj, activeCardObj);
+    const activeDisplayRegexScripts = resolvedAllRegex.filter(
+      (r) => !r.disabled && !this.core.isRegexSection(r) && (r.markdownOnly || !r.promptOnly),
+    );
+    const activeHtmlTemplates = resolvedAllRegex
+      .filter((r) => !r.disabled && !this.core.isRegexSection(r) && isHtmlBeautifyRegex(r.replaceString))
+      .map((r) => ({ name: r.scriptName || '', findRegex: r.findRegex || '', html: r.replaceString || '' }));
+    const htmlTemplatesHash = activeHtmlTemplates.length > 0 ? textHash(JSON.stringify(activeHtmlTemplates)) : '';
     const displayRegexHash = textHash(JSON.stringify(activeDisplayRegexScripts));
     const skipDisplayRegex =
       Boolean(options.knownDisplayRegexHash) && options.knownDisplayRegexHash === displayRegexHash;
@@ -851,7 +1053,7 @@ export class TavernAdapter {
           })),
           hasFrontendHtml: Boolean(c.regexScripts?.some((r) => !r.disabled && isHtmlBeautifyRegex(r.replaceString))),
           hasHelperScripts: Boolean(c.tavernHelperScripts?.some((s) => s.enabled)),
-          regexScripts: (c.regexScripts ?? []).map(summarizeRegexScript),
+          regexScripts: (c.regexScripts ?? []).map((r, idx) => summarizeRegexScript(r, idx, this.core.isRegexSection(r))),
           regexRevision: textHash(JSON.stringify(c.regexScripts ?? [])),
           helperScripts: activeHelpers.slice(globalHelpers.length + presetHelpers.length).map(summarizeHelperScript),
           importedAt: c.importedAt,
@@ -878,18 +1080,19 @@ export class TavernAdapter {
             charLength: effectiveChars,
           };
         }),
-        regexScripts: (p.regexScripts ?? []).map(summarizeRegexScript),
+        regexScripts: (p.regexScripts ?? []).map((r, idx) => summarizeRegexScript(r, idx, this.core.isRegexSection(r))),
         regexRevision: textHash(JSON.stringify(p.regexScripts ?? [])),
         helperScripts: (p.id === config.activePresetId
           ? activeHelpers.slice(globalHelpers.length, globalHelpers.length + presetHelpers.length)
           : this.core.withHelperScriptIds(p.tavernHelperScripts ?? [])).map(summarizeHelperScript),
         importedAt: p.importedAt,
       })),
-      globalRegexScripts: globalScripts.map(summarizeRegexScript),
+      globalRegexScripts: globalScripts.map((r, idx) => summarizeRegexScript(r, idx, this.core.isRegexSection(r))),
       globalRegexRevision: textHash(JSON.stringify(globalScripts)),
       globalHelperScripts: activeHelpers.slice(0, globalHelpers.length).map(summarizeHelperScript),
       activeDisplayRegexScripts: skipDisplayRegex ? undefined : activeDisplayRegexScripts,
       displayRegexHash,
+      htmlTemplatesHash,
       lorebooks: lorebooks.map((b) => ({
         id: b.id,
         name: b.name,
@@ -1035,7 +1238,7 @@ export class TavernAdapter {
   prepareCompiledTurn({ userInput, mode = 'rp', trigger = 'send', turnNonce }) {
     this._ensureInit();
     const config = this.storage.getConfig();
-    const session = this.storage.getSession(DEFAULT_SESSION_ID);
+    const session = this._ensureSessionSynced(config);
     const storyKey = this.getActiveStoryKey(config);
     const allTurns = this.storyLog.readTurns(storyKey);
     const activeCard = this.getActiveCard(config);
@@ -1043,7 +1246,15 @@ export class TavernAdapter {
     const userName = config.userName || 'User';
     const userPersona = typeof config.userPersona === 'string' ? config.userPersona.trim() : '';
     const charName = activeCard?.name || 'Character';
-    const macroCtx = { char: charName, user: userName, persona: userPersona, scenario: activeCard?.scenario || '', vars: {} };
+    const readableStat = this.core.readableMvuData(session.statData ?? {});
+    const macroCtx = {
+      char: charName,
+      user: userName,
+      persona: userPersona,
+      scenario: activeCard?.scenario || '',
+      vars: {},
+      statData: readableStat,
+    };
 
     if (mode === 'ooc') {
       const oocPrompt = [
@@ -1076,7 +1287,6 @@ export class TavernAdapter {
     const recentFullEntries = windowSplit.fullEntries;
     const recentTurns = recentFullEntries.map((entry) => entry.turn);
     const loreEntries = this._selectTriggeredLoreEntries(config, activeCard, allTurns, userInput);
-    const readableStat = this.core.readableMvuData(session.statData ?? {});
 
     const sections = [];
     sections.push(`[TAVERN MODE C TURN | turn_nonce: ${turnNonce} | trigger: ${trigger}]`);
@@ -1184,7 +1394,7 @@ export class TavernAdapter {
   buildRotateResumePrompt({ reason = 'manual_rotate' } = {}) {
     this._ensureInit();
     const config = this.storage.getConfig();
-    const session = this.storage.getSession(DEFAULT_SESSION_ID);
+    const session = this._ensureSessionSynced(config);
     const storyKey = this.getActiveStoryKey(config);
     const turns = this.storyLog.readTurns(storyKey);
     const activeCard = this.getActiveCard(config);
@@ -1261,7 +1471,7 @@ export class TavernAdapter {
     }
 
     const config = this.storage.getConfig();
-    const session = this.storage.getSession(DEFAULT_SESSION_ID);
+    const session = this._ensureSessionSynced(config);
     const storyKey = this.getActiveStoryKey(config);
     const activeCard = this.getActiveCard(config);
     const userName = config.userName || 'User';
@@ -1274,6 +1484,10 @@ export class TavernAdapter {
       onCommand: (cmd) => mvuCommands.push(cmd),
     });
     session.statData = mvuRes.statData;
+    session.statDataStoryKey = storyKey;
+    if (session.openingStatDataByStoryKey && storyKey in session.openingStatDataByStoryKey) {
+      delete session.openingStatDataByStoryKey[storyKey];
+    }
     session.lastCommittedMvuSignature = `${activeCard?.id ?? 'none'}#${
       config.activeChatSlots?.[config.activeCardId ?? ''] || 'default'
     }|${this.core.computeMvuBlockSignature(healed)}`;
@@ -1394,6 +1608,16 @@ export class TavernAdapter {
           const current = this.storage.getConfig();
           const next = { ...current, ...params };
           this.storage.saveConfig(next);
+          const cardChanged = 'activeCardId' in params && next.activeCardId !== current.activeCardId;
+          const storyKeyChanged = this.getActiveStoryKey(next) !== this.getActiveStoryKey(current);
+          const lorebooksChanged = 'activeLorebookIds' in params;
+          if (cardChanged || storyKeyChanged) {
+            this._syncSessionToStoryKey(next, this.getActiveStoryKey(next));
+            this.companionWeb?.notifyStateChanged();
+          } else if (lorebooksChanged && this.storyLog.readTurns(this.getActiveStoryKey(next)).length === 0) {
+            this._syncSessionToStoryKey(next, this.getActiveStoryKey(next), { clearOpeningCache: true });
+            this.companionWeb?.notifyStateChanged();
+          }
           return ok(this.buildBootstrapPayload());
         }
 
@@ -1554,6 +1778,8 @@ export class TavernAdapter {
           const cfg = this.storage.getConfig();
           cfg.activeCardId = match.id;
           this.storage.saveConfig(cfg);
+          this._syncSessionToStoryKey(cfg);
+          this.companionWeb?.notifyStateChanged();
           return ok(this.buildBootstrapPayload(), `已切换到角色卡: ${match.name}`);
         }
 
@@ -1580,6 +1806,8 @@ export class TavernAdapter {
           const cfg = this.storage.getConfig();
           cfg.activeCardId = card.id;
           this.storage.saveConfig(cfg);
+          this._syncSessionToStoryKey(cfg);
+          this.companionWeb?.notifyStateChanged();
           return ok(this.buildBootstrapPayload(), `已导入角色卡: ${card.name}`);
         }
 
@@ -1588,11 +1816,25 @@ export class TavernAdapter {
           const id = String(params.id || '').trim();
           if (!id) return fail('缺少资源 ID');
           const cfg = this.storage.getConfig();
+          const prevCardId = cfg.activeCardId;
           if (kind === 'card') {
             this.storage.deleteCard(id);
-            if (cfg.activeCardId === id) {
-              cfg.activeCardId = this.storage.listCardSummaries()[0]?.id;
+            const session = this.storage.getSession(DEFAULT_SESSION_ID);
+            if (session.openingStatDataByStoryKey) {
+              let changed = false;
+              for (const k of Object.keys(session.openingStatDataByStoryKey)) {
+                if (k === id || k.startsWith(`${id}__`)) {
+                  delete session.openingStatDataByStoryKey[k];
+                  changed = true;
+                }
+              }
+              if (changed) this.storage.saveSession(session);
+            }
+            if (prevCardId === id) {
+              cfg.activeCardId = this.storage.listCardSummaries()[0]?.id ?? null;
               this.storage.saveConfig(cfg);
+              this._syncSessionToStoryKey(cfg);
+              this.companionWeb?.notifyStateChanged();
             }
           } else if (kind === 'preset') {
             this.storage.deletePreset(id);
@@ -1604,6 +1846,9 @@ export class TavernAdapter {
             this.storage.deleteLorebook(id);
             cfg.activeLorebookIds = (cfg.activeLorebookIds || []).filter((x) => x !== id);
             this.storage.saveConfig(cfg);
+            if (this.storyLog.readTurns(this.getActiveStoryKey(cfg)).length === 0) {
+              this._syncSessionToStoryKey(cfg, this.getActiveStoryKey(cfg), { clearOpeningCache: true });
+            }
           } else {
             return fail(`不支持删除的资源类型: ${kind}`);
           }
@@ -1721,6 +1966,7 @@ export class TavernAdapter {
           if (!r) return fail('正则条目不存在');
           r.disabled = params.enabled !== undefined ? !params.enabled : !r.disabled;
           this.storage.savePreset(preset);
+          this.companionWeb?.notifyStateChanged();
           return ok(this.buildBootstrapPayload());
         }
 
@@ -1806,6 +2052,9 @@ export class TavernAdapter {
             cfg.activeLorebookIds = [...(cfg.activeLorebookIds || []), book.id];
             this.storage.saveConfig(cfg);
           }
+          if (this.storyLog.readTurns(this.getActiveStoryKey(cfg)).length === 0) {
+            this._syncSessionToStoryKey(cfg, this.getActiveStoryKey(cfg), { clearOpeningCache: true });
+          }
           return ok(this.buildBootstrapPayload(), `已导入世界书: ${book.name}`);
         }
 
@@ -1816,6 +2065,9 @@ export class TavernAdapter {
           const cfg = this.storage.getConfig();
           cfg.activeLorebookIds = (cfg.activeLorebookIds || []).filter((id) => id !== book.id);
           this.storage.saveConfig(cfg);
+          if (this.storyLog.readTurns(this.getActiveStoryKey(cfg)).length === 0) {
+            this._syncSessionToStoryKey(cfg, this.getActiveStoryKey(cfg), { clearOpeningCache: true });
+          }
           return ok(this.buildBootstrapPayload(), `已删除世界书: ${book.name}`);
         }
 
@@ -1841,6 +2093,10 @@ export class TavernAdapter {
           }
           const next = this.core.applyNativeWorldInfo ? this.core.applyNativeWorldInfo(book, payloadToApply) : { ...book, ...payloadToApply };
           this._saveResolvedWorldbook(resolved, next);
+          const cfgAfterSave = this.storage.getConfig();
+          if (this.storyLog.readTurns(this.getActiveStoryKey(cfgAfterSave)).length === 0) {
+            this._syncSessionToStoryKey(cfgAfterSave, this.getActiveStoryKey(cfgAfterSave), { clearOpeningCache: true });
+          }
           const rev =
             params.entryKey !== undefined
               ? textHash(
@@ -1865,6 +2121,10 @@ export class TavernAdapter {
             book.entries = parsed.entries;
           }
           this._saveResolvedWorldbook(resolved, book);
+          const cfgAfterReplace = this.storage.getConfig();
+          if (this.storyLog.readTurns(this.getActiveStoryKey(cfgAfterReplace)).length === 0) {
+            this._syncSessionToStoryKey(cfgAfterReplace, this.getActiveStoryKey(cfgAfterReplace), { clearOpeningCache: true });
+          }
           return ok({ ok: true, bookId: book.id, bookName: book.name });
         }
 
@@ -1875,6 +2135,9 @@ export class TavernAdapter {
           const names = Array.isArray(params.worldbooks) ? params.worldbooks : [];
           card.customExtensions = { ...(card.customExtensions || {}), world: names[0] || '' };
           this.storage.saveCard(card);
+          if (this.storyLog.readTurns(this.getActiveStoryKey(cfg)).length === 0) {
+            this._syncSessionToStoryKey(cfg, this.getActiveStoryKey(cfg), { clearOpeningCache: true });
+          }
           return ok(this.buildBootstrapPayload());
         }
 
@@ -1888,6 +2151,9 @@ export class TavernAdapter {
             .map((x) => all.find((b) => b.id === x || b.name === x)?.id)
             .filter(Boolean);
           this.storage.saveConfig(cfg);
+          if (this.storyLog.readTurns(this.getActiveStoryKey(cfg)).length === 0) {
+            this._syncSessionToStoryKey(cfg, this.getActiveStoryKey(cfg), { clearOpeningCache: true });
+          }
           return ok(this.buildBootstrapPayload());
         }
 
@@ -1903,6 +2169,9 @@ export class TavernAdapter {
             cfg.chatLorebookIdsByStoryKey[storyKey] = book.id;
           }
           this.storage.saveConfig(cfg);
+          if (this.storyLog.readTurns(storyKey).length === 0) {
+            this._syncSessionToStoryKey(cfg, storyKey, { clearOpeningCache: true });
+          }
           return ok(this.buildBootstrapPayload());
         }
 
@@ -1929,16 +2198,24 @@ export class TavernAdapter {
 
         // --- Regex Scripts ---
         case 'story_app_get_regex': {
-          const scope = params.scope || 'global';
-          const list =
-            scope === 'global'
-              ? this.storage.getGlobalRegexScripts()
-              : scope === 'preset'
-                ? this._resolvePreset(params.targetName || 'in_use')?.regexScripts || []
-                : this._resolveCard(params.targetName || 'current')?.regexScripts || [];
-          const found = list.find((r) => r.id === params.id || r.scriptName === params.name);
-          if (!found) return fail('正则条目不存在');
-          return ok({ regex: found, scope });
+          const bucket = this._resolveRegexBucket(params.scope, params);
+          if (!bucket) return fail(params.scope === 'preset' ? '预设不存在' : '角色卡不存在');
+          if (params.revision && params.revision !== bucket.revision) {
+            return fail('正则列表已经变更，请刷新后重试');
+          }
+          const idx = this._resolveRegexIndex(bucket.list, params);
+          if (idx < 0) return fail('正则条目不存在');
+          if (typeof params.offset === 'number') {
+            const json = JSON.stringify(bucket.list[idx]);
+            const start = Math.max(0, Math.floor(params.offset));
+            const chunkSize = 48_000;
+            const end = Math.min(json.length, start + chunkSize);
+            return ok({
+              chunk: json.slice(start, end),
+              next: end < json.length ? end : null,
+            });
+          }
+          return ok({ regex: bucket.list[idx], scope: bucket.scope });
         }
 
         case 'story_app_get_regexes': {
@@ -1971,85 +2248,111 @@ export class TavernAdapter {
         }
 
         case 'story_app_import_regex': {
+          const bucket = this._resolveRegexBucket(params.scope, params);
+          if (!bucket) return fail(params.scope === 'preset' ? '预设不存在' : '角色卡不存在');
+          if (params.revision && params.revision !== bucket.revision) {
+            return fail('正则列表已经变更，请刷新后重试');
+          }
           const text = this._resolvePayloadText(params, 'json');
           if (!text) return fail('缺少正则 JSON');
           const parsed = this.core.parseRegexImportJson(JSON.parse(text));
           const list = Array.isArray(parsed) ? parsed : [parsed];
-          const scope = params.scope || 'global';
-          if (scope === 'global') {
-            const cur = this.storage.getGlobalRegexScripts();
-            this.storage.saveGlobalRegexScripts([...cur, ...list]);
-          } else if (scope === 'preset') {
-            const preset = this._resolvePreset(params.targetName || 'in_use');
-            if (!preset) return fail('预设不存在');
-            preset.regexScripts = [...(preset.regexScripts || []), ...list];
-            this.storage.savePreset(preset);
-          } else {
-            const card = this._resolveCard(params.targetName || 'current');
-            if (!card) return fail('角色卡不存在');
-            card.regexScripts = [...(card.regexScripts || []), ...list];
-            this.storage.saveCard(card);
-          }
+          const next = params.mode === 'replace' ? [...list] : [...bucket.list, ...list];
+          bucket.save(next);
+          this.companionWeb?.notifyStateChanged();
           return ok(this.buildBootstrapPayload(), `已导入 ${list.length} 条正则`);
         }
 
         case 'story_app_edit_regex': {
-          const scope = params.scope || 'global';
-          const apply = (arr) => {
-            const idx = arr.findIndex((r) => r.id === params.id || r.id === params.regex?.id);
-            if (idx < 0) return null;
-            const patch = params.regex || params;
-            arr[idx] = { ...arr[idx], ...patch, id: arr[idx].id };
-            return arr;
-          };
-          if (scope === 'global') {
-            const next = apply([...this.storage.getGlobalRegexScripts()]);
-            if (!next) return fail('正则条目不存在');
-            this.storage.saveGlobalRegexScripts(next);
-          } else if (scope === 'preset') {
-            const preset = this._resolvePreset(params.targetName || 'in_use');
-            if (!preset) return fail('预设不存在');
-            const next = apply([...(preset.regexScripts || [])]);
-            if (!next) return fail('正则条目不存在');
-            preset.regexScripts = next;
-            this.storage.savePreset(preset);
-          } else {
-            const card = this._resolveCard(params.targetName || 'current');
-            if (!card) return fail('角色卡不存在');
-            const next = apply([...(card.regexScripts || [])]);
-            if (!next) return fail('正则条目不存在');
-            card.regexScripts = next;
-            this.storage.saveCard(card);
+          const bucket = this._resolveRegexBucket(params.scope, params);
+          if (!bucket) return fail(params.scope === 'preset' ? '预设不存在' : '角色卡不存在');
+          if (params.revision && params.revision !== bucket.revision) {
+            return fail('正则列表已经变更，请刷新后重试');
           }
+          const idx = this._resolveRegexIndex(bucket.list, params);
+          if (idx < 0) return fail('正则条目不存在');
+          const stagedPatch = this._resolvePayloadText(params, 'patch');
+          const patch = stagedPatch ? JSON.parse(stagedPatch) : (params.regex || params);
+          const next = [...bucket.list];
+          next[idx] = { ...next[idx], ...patch, id: next[idx].id };
+          bucket.save(next);
+          this.companionWeb?.notifyStateChanged();
           return ok(this.buildBootstrapPayload());
         }
 
         case 'story_app_manage_regex': {
-          const scope = params.scope || 'global';
-          const op = String(params.operation || params.action || 'toggle');
-          const mutate = (arr) => {
-            const idx = arr.findIndex((r) => r.id === params.id);
-            if (idx < 0) return arr;
-            if (op === 'delete') arr.splice(idx, 1);
-            else if (op === 'toggle') arr[idx].disabled = params.enabled !== undefined ? !params.enabled : !arr[idx].disabled;
-            else if (op === 'move_up' && idx > 0) [arr[idx - 1], arr[idx]] = [arr[idx], arr[idx - 1]];
-            else if (op === 'move_down' && idx < arr.length - 1) [arr[idx], arr[idx + 1]] = [arr[idx + 1], arr[idx]];
-            return arr;
-          };
-          if (scope === 'global') {
-            this.storage.saveGlobalRegexScripts(mutate([...this.storage.getGlobalRegexScripts()]));
-          } else if (scope === 'preset') {
-            const preset = this._resolvePreset(params.targetName || 'in_use');
-            if (!preset) return fail('预设不存在');
-            preset.regexScripts = mutate([...(preset.regexScripts || [])]);
-            this.storage.savePreset(preset);
-          } else {
-            const card = this._resolveCard(params.targetName || 'current');
-            if (!card) return fail('角色卡不存在');
-            card.regexScripts = mutate([...(card.regexScripts || [])]);
-            this.storage.saveCard(card);
+          const bucket = this._resolveRegexBucket(params.scope, params);
+          if (!bucket) return fail(params.scope === 'preset' ? '预设不存在' : '角色卡不存在');
+          if (params.revision && params.revision !== bucket.revision) {
+            return fail('正则列表已经变更，请刷新后重试');
           }
+          const op = String(params.action || params.operation || 'toggle');
+          const next = [...bucket.list];
+          if (op === 'clear') {
+            next.length = 0;
+          } else {
+            const idx = this._resolveRegexIndex(next, params);
+            if (idx < 0) return fail('正则条目不存在');
+            if (op === 'delete') {
+              next.splice(idx, 1);
+            } else if (op === 'toggle') {
+              const targetDisabled =
+                typeof params.disabled === 'boolean'
+                  ? params.disabled
+                  : typeof params.enabled === 'boolean'
+                    ? !params.enabled
+                    : !next[idx].disabled;
+              next[idx] = { ...next[idx], disabled: targetDisabled };
+            } else if (op === 'move_up' && idx > 0) {
+              [next[idx - 1], next[idx]] = [next[idx], next[idx - 1]];
+            } else if (op === 'move_down' && idx < next.length - 1) {
+              [next[idx + 1], next[idx]] = [next[idx], next[idx + 1]];
+            }
+          }
+          bucket.save(next);
+          this.companionWeb?.notifyStateChanged();
           return ok(this.buildBootstrapPayload());
+        }
+
+        case 'story_app_batch_toggle_regex': {
+          const scope = String(params.scope || 'all');
+          const targetDisabled =
+            typeof params.disabled === 'boolean'
+              ? params.disabled
+              : typeof params.enabled === 'boolean'
+                ? !params.enabled
+                : null;
+          if (targetDisabled === null) return fail('缺少 disabled/enabled 布尔参数');
+
+          const applyBatch = (bucket) => {
+            if (!bucket) return 0;
+            let changed = 0;
+            const next = bucket.list.map((r) => {
+              if (this.core.isRegexSection(r)) return r;
+              if (Boolean(r.disabled) === targetDisabled) return r;
+              changed += 1;
+              return { ...r, disabled: targetDisabled };
+            });
+            if (changed > 0) bucket.save(next);
+            return changed;
+          };
+
+          let totalChanged = 0;
+          if (scope === 'all') {
+            totalChanged += applyBatch(this._resolveRegexBucket('global', params));
+            totalChanged += applyBatch(this._resolveRegexBucket('preset', { targetId: params.presetId || 'in_use' }));
+            totalChanged += applyBatch(this._resolveRegexBucket('card', { targetId: params.cardId || 'current' }));
+          } else {
+            const bucket = this._resolveRegexBucket(scope, params);
+            if (!bucket) return fail(scope === 'preset' ? '预设不存在' : '角色卡不存在');
+            totalChanged += applyBatch(bucket);
+          }
+          if (totalChanged > 0) this.companionWeb?.notifyStateChanged();
+          const scopeLabel = scope === 'all' ? '全部生效正则' : scope === 'global' ? '全局正则' : scope === 'preset' ? '预设正则' : '角色卡正则';
+          return ok(
+            this.buildBootstrapPayload(),
+            `已${targetDisabled ? '关闭' : '开启'}${scopeLabel}（变更 ${totalChanged} 条）`,
+          );
         }
 
         case 'story_app_replace_regexes': {
@@ -2059,16 +2362,17 @@ export class TavernAdapter {
           if (scope === 'global') {
             this.storage.saveGlobalRegexScripts(converted);
           } else if (scope === 'preset') {
-            const preset = this._resolvePreset(params.targetName || 'in_use');
+            const preset = this._resolvePreset(params.targetId || params.targetName || 'in_use');
             if (!preset) return fail('预设不存在');
             preset.regexScripts = converted;
             this.storage.savePreset(preset);
           } else {
-            const card = this._resolveCard(params.targetName || 'current');
+            const card = this._resolveCard(params.targetId || params.targetName || 'current');
             if (!card) return fail('角色卡不存在');
             card.regexScripts = converted;
             this.storage.saveCard(card);
           }
+          this.companionWeb?.notifyStateChanged();
           return ok({ ok: true, count: converted.length });
         }
 
@@ -2079,6 +2383,7 @@ export class TavernAdapter {
           if (!r) return fail('正则条目不存在');
           r.disabled = params.enabled !== undefined ? !params.enabled : !r.disabled;
           this.storage.saveCard(card);
+          this.companionWeb?.notifyStateChanged();
           return ok(this.buildBootstrapPayload());
         }
 
@@ -2214,10 +2519,11 @@ export class TavernAdapter {
         case 'story_app_new_chat_slot': {
           const cfg = this.storage.getConfig();
           if (!cfg.activeCardId) return fail('请先选择角色卡');
-          const slotId = `slot_${Date.now().toString(36)}`;
-          const created = this.storyLog.createSlot(cfg.activeCardId, slotId, params.label);
-          cfg.activeChatSlots = { ...(cfg.activeChatSlots || {}), [cfg.activeCardId]: created?.slotId || slotId };
+          const created = this.storyLog.createSlot(cfg.activeCardId);
+          cfg.activeChatSlots = { ...(cfg.activeChatSlots || {}), [cfg.activeCardId]: created.slotId };
           this.storage.saveConfig(cfg);
+          this._syncSessionToStoryKey(cfg, created.storyKey, { clearOpeningCache: true });
+          this.companionWeb?.notifyStateChanged();
           return ok(this.buildBootstrapPayload(), '已创建新存档位');
         }
 
@@ -2226,6 +2532,8 @@ export class TavernAdapter {
           if (!cfg.activeCardId) return fail('请先选择角色卡');
           cfg.activeChatSlots = { ...(cfg.activeChatSlots || {}), [cfg.activeCardId]: String(params.slotId || 'default') };
           this.storage.saveConfig(cfg);
+          this._syncSessionToStoryKey(cfg);
+          this.companionWeb?.notifyStateChanged();
           return ok(this.buildBootstrapPayload());
         }
 
@@ -2234,10 +2542,28 @@ export class TavernAdapter {
           if (!cfg.activeCardId) return fail('请先选择角色卡');
           const slotId = String(params.slotId || '');
           if (!slotId || slotId === 'default') return fail('默认存档位不可删除');
-          this.storyLog.deleteSlot(cfg.activeCardId, slotId);
+          const targetStoryKey = this.core.resolveStoryKey(cfg.activeCardId, slotId);
+          this.storyLog.deleteSlot(targetStoryKey);
+          const sessionForCleanup = this.storage.getSession(DEFAULT_SESSION_ID);
+          let cleaned = false;
+          if (sessionForCleanup.scopedVariables?.chatByStoryKey && targetStoryKey in sessionForCleanup.scopedVariables.chatByStoryKey) {
+            delete sessionForCleanup.scopedVariables.chatByStoryKey[targetStoryKey];
+            cleaned = true;
+          }
+          if (sessionForCleanup.scopedVariables?.scriptByStoryKey && targetStoryKey in sessionForCleanup.scopedVariables.scriptByStoryKey) {
+            delete sessionForCleanup.scopedVariables.scriptByStoryKey[targetStoryKey];
+            cleaned = true;
+          }
+          if (sessionForCleanup.openingStatDataByStoryKey && targetStoryKey in sessionForCleanup.openingStatDataByStoryKey) {
+            delete sessionForCleanup.openingStatDataByStoryKey[targetStoryKey];
+            cleaned = true;
+          }
+          if (cleaned) this.storage.saveSession(sessionForCleanup);
           if (cfg.activeChatSlots?.[cfg.activeCardId] === slotId) {
-            cfg.activeChatSlots[cfg.activeCardId] = 'default';
+            cfg.activeChatSlots = { ...(cfg.activeChatSlots || {}), [cfg.activeCardId]: 'default' };
             this.storage.saveConfig(cfg);
+            this._syncSessionToStoryKey(cfg);
+            this.companionWeb?.notifyStateChanged();
           }
           return ok(this.buildBootstrapPayload());
         }
@@ -2247,10 +2573,24 @@ export class TavernAdapter {
           if (!text) return fail('缺少聊天记录 JSONL 内容');
           const cfg = this.storage.getConfig();
           if (!cfg.activeCardId) return fail('请先选择角色卡');
-          const parsed = this.core.parseSillyTavernChatJsonl(text, { userName: cfg.userName || 'User' });
+          const card = this.storage.getCard(cfg.activeCardId);
+          const greetings = card ? [card.firstMessage, ...(card.alternateGreetings ?? [])] : undefined;
+          const parsed = this.core.parseSillyTavernChatJsonl(text, {
+            greetings,
+            fallbackUserName: cfg.userName || 'User',
+          });
           const storyKey = this.getActiveStoryKey(cfg);
           if (Array.isArray(parsed?.turns) && parsed.turns.length > 0) {
             this.storyLog.replaceTurns(storyKey, parsed.turns);
+            if (parsed.greetingIndex !== undefined) {
+              cfg.activeGreetingIndices = {
+                ...(cfg.activeGreetingIndices || {}),
+                [storyKey]: parsed.greetingIndex,
+              };
+              this.storage.saveConfig(cfg);
+            }
+            this._syncSessionToStoryKey(cfg, storyKey, { clearOpeningCache: true });
+            this.companionWeb?.notifyStateChanged();
             return ok(this.buildBootstrapPayload(), `已导入 ${parsed.turns.length} 楼历史对话`);
           }
           return fail('未解析到有效楼层');
@@ -2316,12 +2656,8 @@ export class TavernAdapter {
             kept = turns.slice(0, keepCount);
             this.storyLog.replaceTurns(storyKey, kept);
           }
-          const session = this.storage.getSession(DEFAULT_SESSION_ID);
-          const lastKept = kept[kept.length - 1];
-          if (lastKept?.statData) session.statData = lastKept.statData;
-          if (lastKept?.statsSnapshot) session.state = { ...session.state, ...lastKept.statsSnapshot };
-          session.turnCount = kept.length;
-          this.storage.saveSession(session);
+          this._syncSessionToStoryKey(cfg, storyKey, { clearOpeningCache: kept.length === 0 });
+          this.companionWeb?.notifyStateChanged();
           return ok({ ...this.buildBootstrapPayload(), _modeCDirtyReason: 'rollback_turn' }, `已回滚至第 #${kept.length} 楼`);
         }
 
@@ -2346,7 +2682,12 @@ export class TavernAdapter {
           const cfg = this.storage.getConfig();
           const storyKey = this.getActiveStoryKey(cfg);
           const ids = Array.isArray(params.turnIds) ? params.turnIds : params.turnId ? [params.turnId] : [];
-          const byId = this.storyLog.readSnapshots(storyKey, ids);
+          const activeCardId = cfg.activeCardId || 'default';
+          const activeSlot = cfg.activeChatSlots?.[activeCardId] || 'default';
+          const scopeMatches =
+            (params.cardId === undefined || String(params.cardId) === activeCardId) &&
+            (params.chatSlot === undefined || String(params.chatSlot) === activeSlot);
+          const byId = scopeMatches ? this.storyLog.readSnapshots(storyKey, ids) : undefined;
           if (Array.isArray(params.turnIds)) {
             const snapshots = {};
             for (const id of params.turnIds) {
@@ -2365,12 +2706,89 @@ export class TavernAdapter {
 
         // --- Variables & Greetings & Personas ---
         case 'story_app_set_stat_data': {
-          const session = this.storage.getSession(DEFAULT_SESSION_ID);
-          if (params.statData && typeof params.statData === 'object') {
-            session.statData = params.statData;
-            this.storage.saveSession(session);
+          if (!params.statData || typeof params.statData !== 'object' || Array.isArray(params.statData)) {
+            return fail('无效的 statData 参数');
           }
-          return ok({ statData: this.core.readableMvuData(session.statData ?? {}) });
+          const expected = params.expected && typeof params.expected === 'object' ? params.expected : null;
+          const messageVariables = Boolean(params.messageVariables);
+          const receiptOnly = Boolean(params.receiptOnly);
+          if (messageVariables && !expected) {
+            return fail('Message writes require the active card, slot and turn.');
+          }
+          const cfg = this.storage.getConfig();
+          const cardId = cfg.activeCardId || 'default';
+          const chatSlot = cfg.activeChatSlots?.[cardId] || 'default';
+          const storyKey = this.getActiveStoryKey(cfg);
+          const card = cfg.activeCardId ? this.storage.getCard(cfg.activeCardId) : null;
+          const greetingIndex = Math.max(
+            0,
+            Math.min(card?.alternateGreetings?.length ?? 0, cfg.activeGreetingIndices?.[storyKey] ?? 0),
+          );
+          if (expected) {
+            if (
+              cardId !== expected.cardId ||
+              chatSlot !== expected.chatSlot ||
+              greetingIndex !== expected.greetingIndex ||
+              !this.storyLog.checkLatestSnapshot(
+                storyKey,
+                expected.turnId ?? null,
+                messageVariables ? params.statData : undefined,
+              )
+            ) {
+              return fail('楼层或存档已切换，已取消过期的变量写入');
+            }
+          }
+          const session = this.storage.getSession(DEFAULT_SESSION_ID);
+          session.statData = params.statData;
+          session.statDataStoryKey = storyKey;
+          if (this.storyLog.readTurns(storyKey).length === 0) {
+            session.openingStatDataByStoryKey = {
+              ...(session.openingStatDataByStoryKey || {}),
+              [storyKey]: { greetingIndex, statData: params.statData },
+            };
+          } else if (session.openingStatDataByStoryKey && storyKey in session.openingStatDataByStoryKey) {
+            delete session.openingStatDataByStoryKey[storyKey];
+          }
+          this.storage.saveSession(session);
+          this.companionWeb?.notifyStateChanged();
+          return ok(
+            receiptOnly
+              ? { statData: this.core.readableMvuData(session.statData ?? {}) }
+              : this.buildBootstrapPayload(),
+          );
+        }
+
+        case 'story_app_reset_stat_data': {
+          const cfg = this.storage.getConfig();
+          const storyKey = this.getActiveStoryKey(cfg);
+          const card = cfg.activeCardId ? this.storage.getCard(cfg.activeCardId) : null;
+          const mode = params.mode === 'clear' ? 'clear' : 'reinit';
+          const greetingIdx = Math.max(
+            0,
+            Math.min(card?.alternateGreetings?.length ?? 0, cfg.activeGreetingIndices?.[storyKey] ?? 0),
+          );
+          const extraLorebooks = card ? this._collectExtraLorebooksForStory(cfg, card, storyKey) : [];
+          const nextStatData =
+            mode === 'reinit' && card
+              ? this._initCardMvuIfEmpty(card, cfg.userName || 'User', greetingIdx, extraLorebooks)
+              : {};
+          const session = this.storage.getSession(DEFAULT_SESSION_ID);
+          if (session.openingStatDataByStoryKey && storyKey in session.openingStatDataByStoryKey) {
+            delete session.openingStatDataByStoryKey[storyKey];
+          }
+          session.statData = nextStatData;
+          session.statDataStoryKey = storyKey;
+          session.storyContextEpoch = (session.storyContextEpoch ?? 0) + 1;
+          this.storage.saveSession(session);
+          const turns = this.storyLog.readTurns(storyKey);
+          if (turns.length > 0) {
+            this.storyLog.checkLatestSnapshot(storyKey, turns[turns.length - 1].turnId, nextStatData);
+          }
+          this.companionWeb?.notifyStateChanged();
+          return ok(
+            this.buildBootstrapPayload(),
+            Object.keys(nextStatData).length > 0 ? '已重置为当前角色卡初始 MVU 变量' : '已清空当前角色卡 MVU 变量',
+          );
         }
 
         case 'story_app_set_chat_variables': {
@@ -2406,11 +2824,18 @@ export class TavernAdapter {
         case 'story_app_select_greeting': {
           const cfg = this.storage.getConfig();
           const storyKey = this.getActiveStoryKey(cfg);
+          const card = cfg.activeCardId ? this.storage.getCard(cfg.activeCardId) : null;
+          const total = card ? 1 + (card.alternateGreetings?.length ?? 0) : 1;
+          const clamped = Math.max(0, Math.min(total - 1, Number(params.index ?? 0)));
           cfg.activeGreetingIndices = {
             ...(cfg.activeGreetingIndices || {}),
-            [storyKey]: Math.max(0, Number(params.index ?? 0)),
+            [storyKey]: clamped,
           };
           this.storage.saveConfig(cfg);
+          if (this.storyLog.readTurns(storyKey).length === 0) {
+            this._syncSessionToStoryKey(cfg, storyKey, { clearOpeningCache: true });
+            this.companionWeb?.notifyStateChanged();
+          }
           return ok(this.buildBootstrapPayload());
         }
 
@@ -2426,6 +2851,10 @@ export class TavernAdapter {
             card.alternateGreetings[idx - 1] = text;
           }
           this.storage.saveCard(card);
+          const storyKey = this.getActiveStoryKey(cfg);
+          if (this.storyLog.readTurns(storyKey).length === 0 && (cfg.activeGreetingIndices?.[storyKey] ?? 0) === idx) {
+            this._syncSessionToStoryKey(cfg, storyKey, { clearOpeningCache: true });
+          }
           return ok(this.buildBootstrapPayload());
         }
 

@@ -98,7 +98,7 @@ NekoPaper 采用单仓库自包含设计，内置独立 React 前端源码（`sr
 | **全栈自包含架构** | 单仓库集成 React 前端、SillyTavern 核心运行时与 Windows 原生窗口桥接，独立运行与构建 |
 | **无印手账白独立窗口** | 默认 **`muji-white`（无印手账白）** 纸感主题，独立配置目录的 Chrome / Edge `--app` 窗口（严禁误吸日常浏览窗口）+ Win32 DWM 标题栏着色 + 自动磁吸对齐 Gemini 桌面端 |
 | **静默后台触发输入** | Gemini **最小化**时走 `background-uia-minimized`（`ValuePattern` + `ScrollItemPattern` + `InvokePattern`），**零弹窗、零抢焦点、零剪贴板/鼠标改动**；非最小化在后台时走 `no-raise` 保持 Z-order 不上浮；自动处理闲置页面刷新恢复 |
-| **SillyTavern 全栈兼容** | V2/V3 PNG & JSON 角色卡（含原地无损更新）、MB 级超大预设分片导入、外部与**内嵌世界书**单条编辑、三层正则、QuickJS WASM EJS、MVU（含 Zod）、`TavernHelper`（严格过滤已禁用脚本）与 CSP 安全前端美化 `iframe` 沙箱 |
+| **SillyTavern 全栈兼容** | V2/V3 PNG & JSON 角色卡（含原地无损更新）、MB 级超大预设分片导入、外部与**内嵌世界书**单条编辑、三层正则与当前生效正则总控窗口、QuickJS WASM EJS、按角色卡/存档位严格隔离的 MVU（含 Zod 与一键重置/清空）、`TavernHelper`（严格过滤已禁用脚本）与 CSP 安全前端美化 `iframe` 沙箱 |
 | **顺序分片与长程续航** | `≤ 40 KB / ≤ 650 行` 顺序无截断分片 + 可选 2 位短核验码开关（默认关闭）；`scanLorebooks()` 尊重 `scanDepth` / `tokenBudget`；滑动窗口近期楼层 + 早期全量 `<memory_summary>`；长会话一键生成「新窗续写引导包」 |
 | **自适应纯净 Skill 体系** | 仓库内置可上传的 `generated-skills/tavern-rp-writer/`（及单文件兜底版 `tavern-rp-writer-single/SKILL.md`）；**角色无关、协议自适应**，按本轮分片是否带核验码自动切换，换卡或切开关无需重传 |
 | **极速局域网手机伴侣 PWA** | 同局域网扫码 / 8 位配对码直连，**Gzip-Before-Encrypt** ChaCha20-Poly1305 端到端加密（原生 OpenSSL + 10×13-bit 浏览器 Poly1305）、ETag `304` 缓存与增量脚本哈希省略 |
@@ -112,7 +112,7 @@ NekoPaper 采用单仓库自包含设计，内置独立 React 前端源码（`sr
 ### 🃏 2. SillyTavern 生态深度兼容
 - **角色卡库与多周目存档**：导入标准 PNG（V2/V3）与 JSON 角色卡，支持原地无损更新卡面、设定与内嵌世界书并保留全部周目存档；支持导入 SillyTavern 标准 JSONL 聊天记录。
 - **超大预设与完整世界书编辑**：内置请求分片重组机制，轻松导入 MB 级超大多段式预设；无论是外部世界书还是**角色卡内嵌世界书**，均支持单条精准读取、编辑与合并保存。
-- **模板、变量与前端美化沙箱**：内置 QuickJS WASM 沙箱版 EJS 模板引擎、三层正则管线、MVU 状态树（RFC 6902 JSON Patch + Zod 校验运行时）、`TavernHelper` 常用脚本接口以及 CSP 隔离的前端美化 `iframe` 沙箱。
+- **模板、变量与前端美化沙箱**：内置 QuickJS WASM 沙箱版 EJS 模板引擎、三层正则管线与**当前生效正则总控窗口**（底部栏 `正则 X/Y` 入口，汇总全局 / 当前预设 / 当前角色卡，支持总开关、全局与分组一键全开全关、单条开关与行内编辑）、**按角色卡与存档位严格隔离的 MVU 状态树**（切卡/切存档/切开场白/回滚自动绑定还原，拦截过期写入并支持一键重置/清空）、`TavernHelper` 常用脚本接口以及 CSP 隔离的前端美化 `iframe` 沙箱。
 
 ### 🧠 3. 精准上下文编译与长会话续航
 - **精准动态装配**：编译管线接入 `scanLorebooks()` 与 `splitTurnsByRecentFloors()`，严格遵循每本世界书的 `scanDepth` / `tokenBudget` 与记忆窗口设置，动态组织近期对话与早期全量 `<memory_summary>`。

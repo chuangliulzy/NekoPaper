@@ -66,6 +66,7 @@ import { FloorRenderer } from './FloorRenderer';
 import { loadFrontendWithScriptCache, type HelperScriptCache } from './helper-script-cache';
 import { GlobalHelperManager, prepareGlobalHelperImport } from './GlobalHelperManager';
 import { RegexManager, type RegexImportMode, type RegexMutation, type RegexSummary } from './RegexManager';
+import { ActiveRegexModal, type ActiveRegexGroup } from './ActiveRegexModal';
 import { ExternalWorldbookEditor } from './ExternalWorldbookEditor';
 import { EmbeddedWorldbookEntryEditor } from './WorldbookEntryEditor';
 import { isRegexImportJson, parseRegexImportJson } from '../core/regex-parser';
@@ -448,6 +449,7 @@ interface BootstrapData {
   globalHelperScripts?: Array<HelperScriptSummary & { id: string; contentHash: string }>;
   activeDisplayRegexScripts?: RegexScript[];
   displayRegexHash?: string;
+  htmlTemplatesHash?: string;
   imBridgeStatus?: ImBridgeStatusSummary;
   companionWebStatus?: CompanionWebStatusSummary;
   analyzerStatus?: AnalyzerStatusSummary;
@@ -998,6 +1000,7 @@ export function AppView() {
   const [jumpingGreeting, setJumpingGreeting] = useState<boolean>(false);
   const [jumpGreetingInput, setJumpGreetingInput] = useState<string>('');
   const [pendingRegexImport, setPendingRegexImport] = useState<PendingRegexImport | null>(null);
+  const [regexModalOpen, setRegexModalOpen] = useState(false);
   const [regexBusy, setRegexBusy] = useState(false);
   const regexBusyRef = useRef(false);
   const regexFileRequestRef = useRef(0);
@@ -1551,7 +1554,8 @@ export function AppView() {
         (name === 'story_app_update_config' && 'activePresetId' in args) ||
         (name === 'story_app_delete_asset' && args.kind === 'preset') ||
         ((name === 'story_app_edit_regex' || name === 'story_app_import_regex' || name === 'story_app_manage_regex') &&
-          args.scope === 'preset');
+          args.scope === 'preset') ||
+        (name === 'story_app_batch_toggle_regex' && (args.scope === 'preset' || args.scope === 'all'));
       if (isPresetMutation) {
         invalidatePresetFullCache();
       }
@@ -2378,15 +2382,57 @@ export function AppView() {
   const enabledHelperSig = useMemo(() => JSON.stringify([
     activeCard?.id, activePreset?.id, activeCard?.helperScripts, activePreset?.helperScripts,
     data?.globalHelperScripts?.filter(script => script.enabled),
-  ]), [activeCard, activePreset, data?.globalHelperScripts]);
+    data?.htmlTemplatesHash ?? '',
+  ]), [activeCard, activePreset, data?.globalHelperScripts, data?.htmlTemplatesHash]);
   const needsFrontend = !data?.panelPreview && Boolean(
-    activeCard?.hasHelperScripts || activeCard?.hasFrontendHtml ||
+    activeCard?.hasHelperScripts || activeCard?.hasFrontendHtml || data?.htmlTemplatesHash ||
     activePreset?.helperScripts?.some(s => s.enabled) || data?.globalHelperScripts?.some(s => s.enabled)
   );
   const frontend = needsFrontend && cardFrontend?.signature === enabledHelperSig &&
     cardFrontend.payload.cardId === (activeCard?.id ?? '') &&
     (!('presetId' in cardFrontend.payload) || (cardFrontend.payload.presetId ?? null) === (activePreset?.id ?? null))
     ? cardFrontend.payload : null;
+  const activeRegexGroups = useMemo<ActiveRegexGroup[]>(() => {
+    const list: ActiveRegexGroup[] = [
+      {
+        scope: 'global',
+        label: '全局正则',
+        revision: data?.globalRegexRevision,
+        rules: data?.globalRegexScripts ?? [],
+      },
+    ];
+    if (activePreset) {
+      list.push({
+        scope: 'preset',
+        label: `预设正则（${activePreset.name}）`,
+        targetId: activePreset.id,
+        revision: activePreset.regexRevision,
+        rules: activePreset.regexScripts ?? [],
+      });
+    }
+    if (activeCard) {
+      list.push({
+        scope: 'card',
+        label: `角色卡正则（${activeCard.name}）`,
+        targetId: activeCard.id,
+        revision: activeCard.regexRevision,
+        rules: activeCard.regexScripts ?? [],
+      });
+    }
+    return list;
+  }, [data?.globalRegexRevision, data?.globalRegexScripts, activePreset, activeCard]);
+  const activeRegexStats = useMemo(() => {
+    let total = 0;
+    let enabled = 0;
+    for (const g of activeRegexGroups) {
+      for (const r of g.rules) {
+        if (r.isSectionHeader) continue;
+        total += 1;
+        if (!r.disabled) enabled += 1;
+      }
+    }
+    return { total, enabled };
+  }, [activeRegexGroups]);
   const cardKey = data?.config.activeCardId ?? '';
   const slotKey = data?.activeChatSlot ?? 'default';
   const savedSnapshots = useMemo(() => new Map<string, Record<string, unknown> | null>(), [cardKey, slotKey]);
@@ -4883,14 +4929,12 @@ export function AppView() {
                 </button>
                 <button
                   className="btn composer-tool-btn"
-                  onClick={() =>
-                    callTool('story_app_update_config', {
-                      enableRegexBeautify: !enableRegexBeautify,
-                    })
-                  }
-                  title="切换全局、预设和角色卡的正则美化（已持久化）"
+                  onClick={() => setRegexModalOpen(true)}
+                  title="打开当前生效正则总控窗口（统一管理全局、预设与角色卡正则开关）"
                 >
-                  {enableRegexBeautify ? '正则：开' : '正则：关'}
+                  {!enableRegexBeautify
+                    ? '正则：已停用'
+                    : `正则 ${activeRegexStats.enabled}/${activeRegexStats.total}`}
                 </button>
               </div>
             </div>
@@ -5986,10 +6030,29 @@ export function AppView() {
               )}
 
               <div className="card-box">
-                <div className="row">
-                  <strong>MVU 变量树（stat_data）</strong>
-                  {mvuSchemaCount > 0 && (
-                    <span className="badge">MVU Zod Schema 已就绪 ({mvuSchemaCount})</span>
+                <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
+                  <div className="row" style={{ gap: 8, alignItems: 'center' }}>
+                    <strong>MVU 变量树（stat_data）</strong>
+                    {mvuSchemaCount > 0 && (
+                      <span className="badge">MVU Zod Schema 已就绪 ({mvuSchemaCount})</span>
+                    )}
+                  </div>
+                  {!readOnly && activeCard && Object.keys(data.statData ?? {}).some((k) => !k.startsWith('$')) && (
+                    <button
+                      type="button"
+                      className="btn btn-xs"
+                      title="按当前角色卡重新初始化 MVU（无 MVU 的角色卡将清空残留变量树，并覆盖当前最新楼层快照）"
+                      onClick={async () => {
+                        const res = await callTool('story_app_reset_stat_data', { mode: 'reinit' });
+                        if (res) {
+                          if (newestTurnId) savedSnapshots.set(newestTurnId, res.statData ?? {});
+                          const hasKeys = Object.keys(res.statData ?? {}).some((k) => !k.startsWith('$'));
+                          setStatusMsg(hasKeys ? '已重置为当前角色卡初始 MVU 变量' : '已清空当前角色卡残留 MVU 变量');
+                        }
+                      }}
+                    >
+                      重置 / 清空 MVU
+                    </button>
                   )}
                 </div>
                 <MvuTreeView data={data.statData ?? {}} />
@@ -6336,6 +6399,57 @@ export function AppView() {
           <div className="status-banner">{statusMsg}</div>
         </div>
       )}
+
+      <ActiveRegexModal
+        open={regexModalOpen}
+        onClose={() => setRegexModalOpen(false)}
+        enableRegexBeautify={enableRegexBeautify}
+        onToggleMasterBeautify={(enabled) => {
+          void callTool('story_app_update_config', { enableRegexBeautify: enabled });
+        }}
+        busy={regexBusy}
+        groups={activeRegexGroups}
+        onToggleRule={(scope, targetId, revision, index, disabled) => {
+          if (!revision) return;
+          void runScriptMutation(async () => {
+            const ok = await callTool('story_app_manage_regex', {
+              scope,
+              targetId,
+              revision,
+              action: 'toggle',
+              index,
+              disabled,
+            });
+            if (!ok) return;
+            setStatusMsg(`已${disabled ? '停用' : '启用'}一条正则规则。`);
+          });
+        }}
+        onBatchToggle={(scope, targetId, disabled) => {
+          void runScriptMutation(async () => {
+            const ok = await callTool('story_app_batch_toggle_regex', {
+              scope,
+              targetId,
+              disabled,
+            });
+            if (!ok) return;
+            const scopeName = scope === 'all' ? '全部生效正则' : scope === 'global' ? '全局正则' : scope === 'preset' ? '预设正则' : '角色卡正则';
+            setStatusMsg(`已${disabled ? '关闭' : '开启'}${scopeName}。`);
+          });
+        }}
+        loadRule={(target, index, revision) => loadRegexRule(target, index, revision)}
+        saveRule={async (target, index, loadedRevision, patch) => {
+          if (regexBusyRef.current) throw new Error('另一项正则操作正在执行，请稍后重试');
+          await runScriptMutation(async () => {
+            const staged = await stageUploadText(JSON.stringify(patch), '正则修改');
+            if (!staged) throw new Error('正则修改上传未完成');
+            const result = await callTool('story_app_edit_regex', {
+              ...target, revision: loadedRevision, index, ...staged,
+            }, { throwOnError: true });
+            if (!result?.config) throw new Error('未收到正则保存确认，请刷新列表后重试');
+            setStatusMsg('正则脚本已保存。');
+          });
+        }}
+      />
     </div>
   );
 }
