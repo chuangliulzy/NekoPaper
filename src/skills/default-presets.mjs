@@ -327,7 +327,7 @@ export const BUILTIN_WRITING_PRESETS = [
     filename: 'references/folder-protocol.md',
     coreSummary: [
       '适用范围：仅限 **Gemini Desktop App（Windows / macOS）** 中开启 `Task` → `Connected folders` 时生效；**Gemini Web 版与纯聊天 Mode C 无需且不支持挂载本地目录**。',
-      '顺序全分片阅读：每轮完整上下文按无截断上限（≤ 40 KB / ≤ 650 行，严格低于单次 800 行限制）拆分为 `to_gemini/turn_<turn_nonce>_part01.md` .. `partNN.md`；**必须按 `part01` → `partNN` 顺序逐份完整读取全部 N 份文件**（**不要并行或乱序读取，严禁跳读、严禁使用 grep/findstr/tail/head 或脚本抽取**）。',
+      '顺序全分片阅读：每轮完整上下文按无截断上限（≤ 44 KB / ≤ 780 行，严格低于单次 800 行限制）拆分为 `to_gemini/turn_<turn_nonce>_part01.md` .. `partNN.md`；**必须按 `part01` → `partNN` 顺序逐份完整读取全部 N 份文件**（**不要并行或乱序读取，严禁跳读、严禁使用 grep/findstr/tail/head 或脚本抽取**）。',
       '自适应核验码（免重传切换）：**若本轮分片末尾带有 2 位「核验码」**，收集并按序用 `-` 连接填入输出文件 `from_gemini/out_<nonce>.md` 顶部 `parts_read: "AA-BB-..."`（守护进程硬核验，漏片将打回补读重写 `out_<nonce>_r1.md`）；**若本轮分片末尾不含「核验码」**，不要寻找、填写或编造 `parts_read`，顶部仅保留 `turn_nonce` 直接创作写入。',
       '极简回执：写入完成后，在聊天窗口仅回复一行简短回执（如 `已写入 out_<nonce>.md`），保持目录整洁、不覆盖或删除历史文件。',
     ].join('\n'),
@@ -342,7 +342,7 @@ export const BUILTIN_WRITING_PRESETS = [
 \`\`\`text
 <已挂载的投影目录>/
 ├─ to_gemini/
-│  ├─ turn_<turn_nonce>_part01.md   # 本轮分片 1（≤ 40 KB / ≤ 650 行，含 turn_nonce 与 part_files 清单）
+│  ├─ turn_<turn_nonce>_part01.md   # 本轮分片 1（≤ 44 KB / ≤ 780 行，含 turn_nonce 与 part_files 清单）
 │  ├─ turn_<turn_nonce>_part02.md   # 本轮分片 2（严格低于 800 行上限，可选末尾 2 位核验码）
 │  └─ turn_<turn_nonce>_partNN.md
 └─ from_gemini/
@@ -352,7 +352,7 @@ export const BUILTIN_WRITING_PRESETS = [
 
 ## 单轮协作流程（4 步）
 
-1. **按顺序逐份完整读取**：每轮**必须按 \`part01.md\` → \`partNN.md\` 顺序逐份完整读取全部 N 份文件**（每份 ≤ 40 KB / ≤ 650 行，单次读取不会截断）。**不要并行或乱序读取**（以保证上下文严格按时间线进入），**严禁跳读中间分片，严禁使用 \`grep\`/\`findstr\`/\`tail\`/\`head\` 或脚本抽取**。
+1. **按顺序逐份完整读取**：每轮**必须按 \`part01.md\` → \`partNN.md\` 顺序逐份完整读取全部 N 份文件**（每份 ≤ 44 KB / ≤ 780 行，单次读取不会截断）。**不要并行或乱序读取**（以保证上下文严格按时间线进入），**严禁跳读中间分片，严禁使用 \`grep\`/\`findstr\`/\`tail\`/\`head\` 或脚本抽取**。
 2. **完整创作（按需收集核验码）**：依据本 Skill 的写作预设与全部输入分片中的角色、预设、世界书、近期楼层与本轮玩家行动进行创作。**仅当本轮分片末尾明确带有「核验码」时**，收集每份末尾的 **2 位一次性短核验码**。
 3. **一次性写入不可变输出**：将本轮完整内容写入 \`from_gemini/out_<turn_nonce>.md\`：
    - **当分片末尾带有「核验码」时**（用户开启了核验码开关），开头附带：

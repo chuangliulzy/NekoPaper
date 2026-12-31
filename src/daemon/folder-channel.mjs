@@ -11,8 +11,11 @@ import { buildPromptPaddingBlock } from './prompt-padding.mjs';
 
 const DEFAULT_POLL_INTERVAL_MS = 1200;
 const DEFAULT_SETTLE_MS = 350;
-const DEFAULT_MAX_PART_BYTES = 40 * 1024;
-const DEFAULT_MAX_PART_LINES = 650;
+const DEFAULT_MAX_PART_BYTES = 44 * 1024;
+const DEFAULT_MAX_PART_LINES = 780;
+const DEFAULT_OTHER_PART_RESERVE_BYTES = 512;
+const DEFAULT_OTHER_PART_RESERVE_LINES = 15;
+const LOOKBACK_WINDOW_RATIO = 0.15;
 const PROOF_CODE_LENGTH = 2;
 const PROOF_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const MAX_EXPECTED_PROOFS = 50;
@@ -70,37 +73,184 @@ function sliceLineByUtf8Bytes(line, maxBytes) {
   return pieces.length > 0 ? pieces : [''];
 }
 
-export function splitContentIntoParts(fullText, { maxBytes = DEFAULT_MAX_PART_BYTES, maxLines = DEFAULT_MAX_PART_LINES } = {}) {
-  const normalized = String(fullText ?? '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-  if (!normalized) return [''];
-  const totalBytes = Buffer.byteLength(normalized, 'utf8');
-  const lines = normalized.split('\n');
-  if (totalBytes <= maxBytes && lines.length <= maxLines) {
-    return [normalized];
+function normalizeNonFenceWhitespace(rawText) {
+  const lines = String(rawText ?? '').replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
+  const out = [];
+  let inFence = false;
+  let prevBlank = false;
+  for (const line of lines) {
+    if (/^\s*```/.test(line)) {
+      out.push(line);
+      inFence = !inFence;
+      prevBlank = false;
+      continue;
+    }
+    if (inFence) {
+      out.push(line);
+      prevBlank = false;
+      continue;
+    }
+    const trimmedRight = line.replace(/[ \t]+$/, '');
+    if (trimmedRight === '') {
+      if (prevBlank) continue;
+      prevBlank = true;
+      out.push('');
+    } else {
+      prevBlank = false;
+      out.push(trimmedRight);
+    }
   }
+  return out;
+}
 
-  const softHeadingBytes = Math.floor(maxBytes * 0.55);
-  const softHeadingLines = Math.floor(maxLines * 0.55);
-  const softBlankBytes = Math.floor(maxBytes * 0.82);
-  const softBlankLines = Math.floor(maxLines * 0.82);
+function trimBlankEdges(lines) {
+  let start = 0;
+  let end = lines.length;
+  while (start < end && lines[start].trim() === '') start++;
+  while (end > start && lines[end - 1].trim() === '') end--;
+  return lines.slice(start, end);
+}
+
+function buildReceiptInstruction({ partCount, partFiles, expectedOutFile, turnNonce, enforceProof }) {
+  const lastPartTag = `part${String(partCount).padStart(2, '0')}`;
+  if (enforceProof) {
+    return [
+      '## 桌面端挂载目录回传协议（顺序全读 + 2 位核验码 + 单次写入）',
+      `- 本轮完整上下文已拆分为 **${partCount} 份**不可变分片：${partFiles.map((f) => `\`${f}\``).join('、')}。`,
+      `- **必须按 \`part01\` 至 \`${lastPartTag}\` 顺序逐份完整读取全部 ${partCount} 份文件**（不要并行或乱序读取，严禁跳读，严禁使用 grep/findstr/tail/head 或脚本抽取）。`,
+      `- 每份文件最末尾都有一个本轮一次性 2 位核验码；写入 \`${expectedOutFile}\` 时，**必须在顶部 YAML frontmatter 回填 \`parts_read: "${Array.from({ length: partCount }, () => 'XX').join('-')}"\`（替换为各分片真实核验码，用 \`-\` 按序连接）**。`,
+      '- 守护进程会做硬核验：漏读或核验码不匹配将被直接拒绝入库并打回补读。',
+      `- 聊天窗口只需回复一行短回执：\`已写入 out_${turnNonce}.md\``,
+      '- 请勿删除、覆盖或修改目录中的其他文件。',
+    ].join('\n');
+  }
+  return [
+    '## 桌面端挂载目录回传协议（顺序全读 + 单次写入）',
+    `- 本轮完整上下文已拆分为 **${partCount} 份**不可变分片：${partFiles.map((f) => `\`${f}\``).join('、')}。`,
+    `- **必须按 \`part01\` 至 \`${lastPartTag}\` 顺序逐份完整读取全部 ${partCount} 份文件**（不要并行或乱序读取，严禁跳读，严禁使用 grep/findstr/tail/head 或脚本抽取）。`,
+    `- 本轮未启用核验码，无需寻找、填写或编造 \`parts_read\`，顺序读完全部分片后直接创作并一次性写入 \`${expectedOutFile}\`（顶部仅保留 \`turn_nonce: "${turnNonce}"\` 即可）。`,
+    `- 聊天窗口只需回复一行短回执：\`已写入 out_${turnNonce}.md\``,
+    '- 请勿删除、覆盖或修改目录中的其他文件。',
+  ].join('\n');
+}
+
+function estimateFirstPartEnvelope({
+  turnNonce,
+  mode,
+  nowIso,
+  expectedOutFile,
+  skillName,
+  meta,
+  enforceProof,
+  estimatedParts,
+}) {
+  const partCount = Math.max(12, Math.floor(estimatedParts || 1) + 2);
+  const partFiles = Array.from(
+    { length: partCount },
+    (_, idx) => `to_gemini/turn_${turnNonce}_part${String(idx + 1).padStart(2, '0')}.md`,
+  );
+  const fmLines = [
+    '---',
+    `turn_nonce: "${turnNonce}"`,
+    `mode: "${mode}"`,
+    `created_at: "${nowIso}"`,
+    `expected_reply_file: "${expectedOutFile}"`,
+    `part: "1/${partCount}"`,
+    `total_parts: ${partCount}`,
+    'part_files:',
+    ...partFiles.map((f) => `  - "${f}"`),
+    ...(skillName ? [`skill: "${skillName}"`] : []),
+    ...(meta?.cardName ? [`card: "${String(meta.cardName).replace(/"/g, '\\"')}"`] : []),
+    ...(meta?.floorIndex !== undefined ? [`last_floor: ${Number(meta.floorIndex)}`] : []),
+    '---',
+  ];
+  const instruction = buildReceiptInstruction({
+    partCount,
+    partFiles,
+    expectedOutFile,
+    turnNonce,
+    enforceProof,
+  });
+  const footer = enforceProof
+    ? `\n\n---\n本分片（第 1/${partCount} 份）完整内容结束，核验码：XX\n`
+    : `\n\n---\n本分片（第 1/${partCount} 份）完整内容结束。\n`;
+  const envelope = `${fmLines.join('\n')}\n\n${instruction}\n\n---\n\n${footer}`;
+  return {
+    bytes: Buffer.byteLength(envelope, 'utf8') + 256,
+    lines: envelope.split('\n').length + 8,
+  };
+}
+
+export function splitContentIntoParts(
+  fullText,
+  {
+    maxBytes = DEFAULT_MAX_PART_BYTES,
+    maxLines = DEFAULT_MAX_PART_LINES,
+    firstPartMaxBytes,
+    firstPartMaxLines,
+  } = {},
+) {
+  const lines = trimBlankEdges(normalizeNonFenceWhitespace(fullText));
+  if (lines.length === 0) return [''];
+  const joinedAll = lines.join('\n');
+
+  const getLimits = (chunkIdx) => {
+    if (chunkIdx === 0) {
+      return {
+        maxB: typeof firstPartMaxBytes === 'number' && firstPartMaxBytes >= 512 ? Math.floor(firstPartMaxBytes) : maxBytes,
+        maxL: typeof firstPartMaxLines === 'number' && firstPartMaxLines >= 10 ? Math.floor(firstPartMaxLines) : maxLines,
+      };
+    }
+    return { maxB: maxBytes, maxL: maxLines };
+  };
+
+  const lim0 = getLimits(0);
+  if (Buffer.byteLength(joinedAll, 'utf8') <= lim0.maxB && lines.length <= lim0.maxL) {
+    return [joinedAll];
+  }
 
   const chunks = [];
   let curLines = [];
+  let curSafeBefore = [];
   let curBytes = 0;
+  let inFence = false;
 
-  function flush() {
-    if (curLines.length === 0) return;
-    const text = curLines.join('\n').replace(/^\n+|\n+$/g, '');
-    if (text.length > 0) chunks.push(text);
+  const flushLines = (arr) => {
+    const trimmed = trimBlankEdges(arr);
+    if (trimmed.length === 0) return;
+    chunks.push(trimmed.join('\n'));
+  };
+
+  const resetCurrentWith = (remainderLines, remainderSafe) => {
     curLines = [];
+    curSafeBefore = [];
     curBytes = 0;
-  }
+    for (let j = 0; j < remainderLines.length; j++) {
+      const l = remainderLines[j];
+      const lb = Buffer.byteLength(l, 'utf8');
+      curLines.push(l);
+      curSafeBefore.push(remainderSafe[j]);
+      curBytes += curLines.length === 1 ? lb : lb + 1;
+    }
+  };
 
-  for (const rawLine of lines) {
+  for (let idx = 0; idx < lines.length; idx++) {
+    const rawLine = lines[idx];
+    const safeBeforeThis = !inFence;
+    if (/^\s*```/.test(rawLine)) {
+      inFence = !inFence;
+    }
+
+    const lim = getLimits(chunks.length);
     const lineBytes = Buffer.byteLength(rawLine, 'utf8');
-    if (lineBytes > maxBytes) {
-      flush();
-      const pieces = sliceLineByUtf8Bytes(rawLine, maxBytes);
+    if (lineBytes > lim.maxB) {
+      if (curLines.length > 0) {
+        flushLines(curLines);
+        curLines = [];
+        curSafeBefore = [];
+        curBytes = 0;
+      }
+      const pieces = sliceLineByUtf8Bytes(rawLine, getLimits(chunks.length).maxB);
       for (const piece of pieces) {
         chunks.push(piece);
       }
@@ -108,41 +258,82 @@ export function splitContentIntoParts(fullText, { maxBytes = DEFAULT_MAX_PART_BY
     }
 
     const addBytes = curLines.length === 0 ? lineBytes : lineBytes + 1;
-    const wouldExceedBytes = curBytes + addBytes > maxBytes;
-    const wouldExceedLines = curLines.length + 1 > maxLines;
-    const isHeading = /^#{1,3}\s+/.test(rawLine);
-    const isBlank = rawLine.trim() === '';
+    const wouldExceedBytes = curBytes + addBytes > lim.maxB;
+    const wouldExceedLines = curLines.length + 1 > lim.maxL;
 
-    if (
-      curLines.length > 0 &&
-      (wouldExceedBytes ||
-        wouldExceedLines ||
-        (isHeading && (curBytes >= softHeadingBytes || curLines.length >= softHeadingLines)) ||
-        (isBlank && (curBytes >= softBlankBytes || curLines.length >= softBlankLines)))
-    ) {
-      flush();
-      if (isBlank) continue;
+    if (curLines.length > 0 && (wouldExceedBytes || wouldExceedLines)) {
+      // Look-back within trailing 15% window for a natural boundary outside fenced code blocks
+      const maxBackBytes = Math.floor(lim.maxB * LOOKBACK_WINDOW_RATIO);
+      const maxBackLines = Math.floor(lim.maxL * LOOKBACK_WINDOW_RATIO);
+      let backBytes = 0;
+      let backLines = 0;
+      let bestHeading = -1;
+      let bestBlank = -1;
+
+      for (let i = curLines.length - 1; i >= 1; i--) {
+        const lineText = curLines[i];
+        backBytes += Buffer.byteLength(lineText, 'utf8') + 1;
+        backLines += 1;
+        if (backBytes > maxBackBytes || backLines > maxBackLines) break;
+        if (!curSafeBefore[i]) continue;
+        if (bestHeading === -1 && /^#{1,3}\s+/.test(lineText)) {
+          bestHeading = i;
+          break;
+        }
+        if (bestBlank === -1 && lineText.trim() === '') {
+          bestBlank = i;
+        }
+      }
+
+      let splitIdx = curLines.length;
+      let dropSplitBlank = false;
+      if (bestHeading !== -1) {
+        splitIdx = bestHeading;
+      } else if (bestBlank !== -1) {
+        splitIdx = bestBlank;
+        dropSplitBlank = true;
+      }
+
+      const head = curLines.slice(0, splitIdx);
+      const tailStart = dropSplitBlank ? splitIdx + 1 : splitIdx;
+      const tailLines = curLines.slice(tailStart);
+      const tailSafe = curSafeBefore.slice(tailStart);
+
+      flushLines(head);
+      resetCurrentWith(tailLines, tailSafe);
+    }
+
+    const limNow = getLimits(chunks.length);
+    const addNow = curLines.length === 0 ? lineBytes : lineBytes + 1;
+    if (curLines.length > 0 && (curBytes + addNow > limNow.maxB || curLines.length + 1 > limNow.maxL)) {
+      flushLines(curLines);
+      curLines = [];
+      curSafeBefore = [];
+      curBytes = 0;
     }
 
     curLines.push(rawLine);
+    curSafeBefore.push(safeBeforeThis);
     curBytes += curLines.length === 1 ? lineBytes : lineBytes + 1;
   }
-  flush();
+  flushLines(curLines);
 
-  if (chunks.length >= 2) {
-    const tailBytes = Buffer.byteLength(chunks[chunks.length - 1], 'utf8');
-    const tinyTailThreshold = Math.min(4 * 1024, Math.floor(maxBytes * 0.12));
-    if (tailBytes < tinyTailThreshold) {
-      const merged = `${chunks[chunks.length - 2]}\n\n${chunks[chunks.length - 1]}`;
-      const hardMaxBytes = Math.min(44 * 1024, Math.floor(maxBytes * 1.1));
-      const hardMaxLines = Math.min(720, Math.floor(maxLines * 1.1));
-      if (Buffer.byteLength(merged, 'utf8') <= hardMaxBytes && merged.split('\n').length <= hardMaxLines) {
-        chunks.splice(chunks.length - 2, 2, merged);
+  // Universal adjacent greedy coalescing pass
+  let changed = true;
+  while (changed && chunks.length >= 2) {
+    changed = false;
+    for (let i = 0; i < chunks.length - 1; i++) {
+      const lim = getLimits(i);
+      const merged = `${chunks[i]}\n\n${chunks[i + 1]}`;
+      if (Buffer.byteLength(merged, 'utf8') <= lim.maxB && merged.split('\n').length <= lim.maxL) {
+        chunks.splice(i, 2, merged);
+        changed = true;
+        break;
       }
     }
   }
 
-  return chunks.length > 0 ? chunks : [normalized];
+  return chunks.length > 0 ? chunks : [joinedAll];
 }
 
 function parseFrontmatterMeta(text) {
@@ -245,8 +436,8 @@ export function parseReplyEnvelope(filename, rawContent) {
  *
  * Guarantees:
  * - Canonical Tavern data directory stays OUTSIDE the mounted folder.
- * - Splits each turn into un-truncated ordered parts (<mounted>/to_gemini/turn_<nonce>_part01..NN.md)
- *   with a unique random 4-char Proof-of-Read token at the end of every part.
+ * - Splits each turn into un-truncated ordered parts (<mounted>/to_gemini/turn_<nonce>_part01..NN.md, <= 44 KB / <= 780 lines)
+ *   with an optional random 2-char Proof-of-Read token at the end of every part.
  * - Daemon strictly verifies `parts_read` in <mounted>/from_gemini/out_<nonce>.md before commit.
  * - ZERO deletes: processed & rejected files are moved to <canonicalDataDir>/relay-archive/.
  * - Rejects cloud-synced directories (OneDrive/Google Drive/iCloud/Dropbox/Nutstore) with clear warning.
@@ -410,10 +601,34 @@ export class FolderChannel extends EventEmitter {
     ].filter((part) => Boolean(part && part.trim()));
     const fullBody = bodyParts.join('\n\n');
 
-    const chunks = splitContentIntoParts(fullBody, {
+    let splitOpts = {
       maxBytes: this.maxPartBytes,
       maxLines: this.maxPartLines,
-    });
+    };
+    if (this.maxPartBytes >= 8 * 1024 && this.maxPartLines >= 80) {
+      const estimatedParts = Math.max(
+        1,
+        Math.ceil(Buffer.byteLength(fullBody, 'utf8') / Math.max(4096, this.maxPartBytes - 2048)),
+      );
+      const p1Reserve = estimateFirstPartEnvelope({
+        turnNonce,
+        mode,
+        nowIso,
+        expectedOutFile,
+        skillName: cleanSkill,
+        meta,
+        enforceProof,
+        estimatedParts,
+      });
+      splitOpts = {
+        maxBytes: Math.max(1024, this.maxPartBytes - DEFAULT_OTHER_PART_RESERVE_BYTES),
+        maxLines: Math.max(40, this.maxPartLines - DEFAULT_OTHER_PART_RESERVE_LINES),
+        firstPartMaxBytes: Math.max(1024, this.maxPartBytes - p1Reserve.bytes),
+        firstPartMaxLines: Math.max(40, this.maxPartLines - p1Reserve.lines),
+      };
+    }
+
+    const chunks = splitContentIntoParts(fullBody, splitOpts);
     const partCount = chunks.length;
     const tokens = enforceProof ? chunks.map(() => generateReadProofCode()) : [];
     const partFilenames = chunks.map(
@@ -421,26 +636,14 @@ export class FolderChannel extends EventEmitter {
     );
     const partFiles = partFilenames.map((fn) => `to_gemini/${fn}`);
     const partPaths = partFilenames.map((fn) => path.join(dirs.toGemini, fn));
-    const lastPartTag = `part${String(partCount).padStart(2, '0')}`;
 
-    const receiptInstruction = enforceProof
-      ? [
-          '## 桌面端挂载目录回传协议（顺序全读 + 2 位核验码 + 单次写入）',
-          `- 本轮完整上下文已拆分为 **${partCount} 份**不可变分片：${partFiles.map((f) => `\`${f}\``).join('、')}。`,
-          `- **必须按 \`part01\` 至 \`${lastPartTag}\` 顺序逐份完整读取全部 ${partCount} 份文件**（不要并行或乱序读取，严禁跳读，严禁使用 grep/findstr/tail/head 或脚本抽取）。`,
-          `- 每份文件最末尾都有一个本轮一次性 2 位核验码；写入 \`${expectedOutFile}\` 时，**必须在顶部 YAML frontmatter 回填 \`parts_read: "${tokens.map(() => 'XX').join('-')}"\`（替换为各分片真实核验码，用 \`-\` 按序连接）**。`,
-          '- 守护进程会做硬核验：漏读或核验码不匹配将被直接拒绝入库并打回补读。',
-          `- 聊天窗口只需回复一行短回执：\`已写入 out_${turnNonce}.md\``,
-          '- 请勿删除、覆盖或修改目录中的其他文件。',
-        ].join('\n')
-      : [
-          '## 桌面端挂载目录回传协议（顺序全读 + 单次写入）',
-          `- 本轮完整上下文已拆分为 **${partCount} 份**不可变分片：${partFiles.map((f) => `\`${f}\``).join('、')}。`,
-          `- **必须按 \`part01\` 至 \`${lastPartTag}\` 顺序逐份完整读取全部 ${partCount} 份文件**（不要并行或乱序读取，严禁跳读，严禁使用 grep/findstr/tail/head 或脚本抽取）。`,
-          `- 本轮未启用核验码，无需寻找、填写或编造 \`parts_read\`，顺序读完全部分片后直接创作并一次性写入 \`${expectedOutFile}\`（顶部仅保留 \`turn_nonce: "${turnNonce}"\` 即可）。`,
-          `- 聊天窗口只需回复一行短回执：\`已写入 out_${turnNonce}.md\``,
-          '- 请勿删除、覆盖或修改目录中的其他文件。',
-        ].join('\n');
+    const receiptInstruction = buildReceiptInstruction({
+      partCount,
+      partFiles,
+      expectedOutFile,
+      turnNonce,
+      enforceProof,
+    });
 
     for (let i = 0; i < partCount; i++) {
       const k = i + 1;

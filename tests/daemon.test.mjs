@@ -206,17 +206,95 @@ test('folder-channel to_gemini/from_gemini atomic roundtrip and cloud rejection'
     const splitTest = splitContentIntoParts('line\n'.repeat(10), { maxBytes: 1024, maxLines: 100 });
     assert.equal(splitTest.length, 1);
 
-    // Default safe ceiling test: <= 40 KB & <= 650 lines (never > 800 lines) + tiny tail merge
+    // Default safe ceiling test: <= 44 KB & <= 780 lines (strictly below 46 KB / 800 lines)
     const bigLine = 'a'.repeat(400);
     const bigText = Array.from({ length: 160 }, () => bigLine).join('\n');
     const bigParts = splitContentIntoParts(bigText);
     assert.ok(bigParts.length >= 2);
     for (const part of bigParts) {
       assert.ok(Buffer.byteLength(part, 'utf8') <= 44 * 1024);
-      assert.ok(part.split('\n').length <= 720);
+      assert.ok(part.split('\n').length <= 780);
     }
     const tinyTail = splitContentIntoParts(`${'x'.repeat(39 * 1024)}\n\n## 尾\n短短一行`);
-    assert.equal(tinyTail.length, 1, 'Tiny <4KB tail shard should merge into previous chunk when within hard limit');
+    assert.equal(tinyTail.length, 1, 'Small tail shard should coalesce into previous chunk when within hard limit');
+
+    // Adjacent coalescing beyond legacy 4 KB cap: 30 KB + 9 KB stays in 1 part
+    const coalesce30Plus9 = splitContentIntoParts(`${'中'.repeat(10 * 1024)}\n\n## 第二段\n${'文'.repeat(3 * 1024)}`);
+    assert.equal(coalesce30Plus9.length, 1, '30 KB + 9 KB heading-separated input should coalesce into 1 part');
+
+    // Fenced code block protection: whitespace preserved verbatim inside fences, collapsed outside fences
+    const fencedInput = [
+      '段落一   ',
+      '',
+      '',
+      '',
+      '```json',
+      '{  ',
+      '',
+      '',
+      '  "a": 1   ',
+      '}',
+      '```',
+      '',
+      '',
+      '',
+      '段落二   ',
+    ].join('\n');
+    const fencedParts = splitContentIntoParts(fencedInput);
+    assert.equal(fencedParts.length, 1);
+    assert.ok(fencedParts[0].includes('段落一\n\n```json'), 'Triple blanks & trailing spaces outside fence should normalize');
+    assert.ok(fencedParts[0].includes('{  \n\n\n  "a": 1   \n}'), 'Whitespace inside fenced code block must stay verbatim');
+    assert.ok(fencedParts[0].endsWith('\n\n段落二'), 'Trailing whitespace outside fence should be stripped');
+
+    // Real-world ~158 KB heading-heavy Markdown corpus packs into 4 parts (not 7) with strict on-disk envelope invariant
+    const fcDefault = new FolderChannel({
+      canonicalDataDir: dataDir,
+      pollIntervalMs: 60_000,
+      settleMs: 10,
+      requireReadProof: true,
+    });
+    fcDefault.configure({ enabled: true, path: mountDir });
+    const paraA = '馆长林砚把黄铜台灯往桌角挪了半寸，让暖黄的光圈恰好覆住摊开的航海日志。纸页边缘因年代久远微微卷起，淡淡的松烟墨味与海风带来的咸湿气息交织在安静的阅览室里。他抬起左手轻轻按住翻动的书角，用指腹逐行核对铅笔写下的页边批注，确保每一处潮汐修正值都与当年观测站的原始电报抄件一一对应。';
+    const paraB = '窗外的木质百叶被晚风吹得轻响，远处码头的汽笛声低沉地滚过水面。负责整理气象年鉴的年轻学徒周明抱着一摞用麻绳捆扎的旧册子走上楼梯，鞋底在木阶上发出规律的轻响。他把册子稳稳放在长桌右侧的毡垫上，又小心翼翼地解开绳结，生怕脆化的纸背在用力拉扯时裂开新的折痕。';
+    const heavySections = [];
+    for (let i = 1; i <= 80; i++) {
+      heavySections.push([
+        `${i % 5 === 0 ? '##' : '###'} 条目 ${String(i).padStart(2, '0')}：档案编目摘录`,
+        '',
+        paraA,
+        '',
+        paraB,
+        '',
+        paraA,
+        '',
+        paraB,
+        '',
+        '',
+        '',
+        ...(i % 2 === 0 ? [paraB] : []),
+      ].join('\n'));
+    }
+    const heavyCorpus = heavySections.join('\n\n');
+    const heavyRes = fcDefault.writeTurnBundle({
+      turnNonce: 'tn_heavy_pack_01',
+      mode: 'rp',
+      promptText: heavyCorpus,
+      meta: { cardName: '北岚港', floorIndex: 12 },
+      requireReadProof: true,
+    });
+    assert.equal(heavyRes.partCount, 4, `Expected ~158 KB heading-heavy bundle to pack into 4 parts, got ${heavyRes.partCount}`);
+    const seenHeadings = [];
+    for (let i = 0; i < heavyRes.partCount; i++) {
+      const diskText = fs.readFileSync(heavyRes.partPaths[i], 'utf8');
+      const diskBytes = Buffer.byteLength(diskText, 'utf8');
+      const diskLines = diskText.split('\n').length;
+      assert.ok(diskBytes <= 44 * 1024, `part${i + 1} exceeded 44 KiB on disk: ${diskBytes} B`);
+      assert.ok(diskLines <= 780, `part${i + 1} exceeded 780 lines on disk: ${diskLines} lines`);
+      for (const line of diskText.split('\n')) {
+        if (/^#{2,3}\s+条目\s+\d+/.test(line)) seenHeadings.push(line);
+      }
+    }
+    assert.equal(seenHeadings.length, 80, 'All 80 section headings must be preserved losslessly across shards');
 
     const received = [];
     fc.on('reply', (payload) => received.push(payload));
