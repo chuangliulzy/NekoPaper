@@ -324,11 +324,15 @@ export class BridgeClient extends EventEmitter {
         sidebarWidth: sidebarWidth || 430,
       });
     }
-    return this.sendCommand('dock', {
+    const dockParams = {
       targetHwnd: resolvedTarget,
       companionHwnd: resolvedCompanion,
       side: side || 'right',
-    });
+    };
+    if (Number.isFinite(Number(sidebarWidth)) && Number(sidebarWidth) >= 220) {
+      dockParams.sidebarWidth = Math.round(Number(sidebarWidth));
+    }
+    return this.sendCommand('dock', dockParams);
   }
 
   async sendText(text, targetHwnd) {

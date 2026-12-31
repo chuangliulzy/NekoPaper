@@ -618,10 +618,15 @@ export async function createModeCDaemon(overrides = {}) {
   // Forward native Windows bridge events
   bridge.on('bridge_event', (evt) => {
     if (evt.event === 'dock-state') {
+      const nextWidth = Number(evt.sidebarWidth);
+      const validWidth = Number.isFinite(nextWidth) && nextWidth >= 220 && nextWidth <= 3200
+        ? Math.round(nextWidth)
+        : undefined;
       stateMachine.updateDock({
         mode: evt.mode || stateMachine.state.dock.mode,
         side: evt.side || stateMachine.state.dock.side,
         targetHwnd: evt.targetHwnd ?? stateMachine.state.dock.targetHwnd,
+        ...(validWidth !== undefined ? { sidebarWidth: validWidth } : {}),
       });
     } else if (evt.event === 'target-lost') {
       stateMachine.updateDock({ mode: 'detached', targetHwnd: null });
@@ -1166,12 +1171,19 @@ export async function createModeCDaemon(overrides = {}) {
         ...(body.side ? { side: body.side } : {}),
       };
       stateMachine.updateDock(nextDock);
+      const bodyWidth = Number(body.sidebarWidth);
+      const savedWidth = Number(stateMachine.state.dock.sidebarWidth);
+      const requestedWidth = Number.isFinite(bodyWidth) && bodyWidth >= 220 && bodyWidth <= 3200
+        ? Math.round(bodyWidth)
+        : (body.useSavedWidth === true && Number.isFinite(savedWidth) && savedWidth >= 220 && savedWidth <= 3200
+          ? Math.round(savedWidth)
+          : undefined);
       const resBridge = await bridge.dockControl({
         action,
         targetHwnd: body.targetHwnd ?? stateMachine.state.dock.targetHwnd,
         companionHwnd: body.companionHwnd ?? registeredCompanionHwnd,
         side: body.side ?? stateMachine.state.dock.side,
-        sidebarWidth: body.sidebarWidth,
+        sidebarWidth: requestedWidth,
       });
       sendJson(req, res, 200, { ok: true, bridgeResult: resBridge, state: getFullState() });
       return;

@@ -1720,9 +1720,20 @@ namespace TavernGeminiDesktop
         private string _effectiveMode = "detached";
         private string _lastReason = "init";
         private int _sidebarWidth = 400;
+        private int _sidebarWidthPx = 0;
+        private int _customHeightDip = 0;
+        private int _customHeightPx = 0;
+        private uint _sidebarSizeDpi = 96;
         private int _gap = 0;
         private bool _lastZoomed = false;
         private bool _inMoveSize = false;
+        private bool _companionInMoveSize = false;
+        private int _lastAppliedCompW = 0;
+        private int _lastAppliedCompH = 0;
+        private long _lastAppliedBoundsMs = 0;
+        private long _lastCompSyncMs = 0;
+        private int _lastEmittedSidebarWidth = 400;
+        private int _lastEmittedCustomHeight = 0;
         private readonly Stopwatch _syncClock = Stopwatch.StartNew();
         private long _lastSyncMs = 0;
         private bool _companionHiddenByBridge = false;
@@ -1847,31 +1858,65 @@ namespace TavernGeminiDesktop
             uint dwmsEventTime)
         {
             IntPtr target = _targetHwnd;
+            IntPtr companion = _companionHwnd;
             if (target == IntPtr.Zero)
             {
                 return;
             }
 
-            // Strictly filter EVENT_OBJECT_LOCATIONCHANGE to top-level target window only.
+            // Strictly filter EVENT_OBJECT_LOCATIONCHANGE to top-level target or companion window only.
             if (eventType == NativeMethods.EVENT_OBJECT_LOCATIONCHANGE)
             {
-                if (idObject != 0 || idChild != 0 || hwnd != target)
+                if (idObject != 0 || idChild != 0)
                 {
                     return;
                 }
-                long nowMs = _syncClock.ElapsedMilliseconds;
-                if (nowMs - _lastSyncMs < 16 && !_inMoveSize)
+                if (hwnd == target)
                 {
+                    long nowMs = _syncClock.ElapsedMilliseconds;
+                    if (nowMs - _lastSyncMs < 16 && !_inMoveSize)
+                    {
+                        return;
+                    }
+                    _lastSyncMs = nowMs;
+                    SyncDockStateOnThread("location-change", true);
                     return;
                 }
-                _lastSyncMs = nowMs;
-                SyncDockStateOnThread("location-change", true);
+                if (companion != IntPtr.Zero && hwnd == companion)
+                {
+                    if (!_companionInMoveSize && _effectiveMode == "dock" && !_companionHiddenByBridge)
+                    {
+                        long nowCompMs = _syncClock.ElapsedMilliseconds;
+                        if (nowCompMs - _lastCompSyncMs >= 150)
+                        {
+                            _lastCompSyncMs = nowCompMs;
+                            CaptureCompanionUserSizeOnThread(true, false);
+                        }
+                    }
+                    return;
+                }
                 return;
             }
 
             if (eventType == NativeMethods.EVENT_SYSTEM_FOREGROUND)
             {
                 SyncDockStateOnThread("foreground-change", false);
+                return;
+            }
+
+            if (companion != IntPtr.Zero && hwnd == companion && idObject == 0 && idChild == 0)
+            {
+                if (eventType == NativeMethods.EVENT_SYSTEM_MOVESIZESTART)
+                {
+                    _companionInMoveSize = true;
+                    return;
+                }
+                if (eventType == NativeMethods.EVENT_SYSTEM_MOVESIZEEND)
+                {
+                    _companionInMoveSize = false;
+                    CaptureCompanionUserSizeOnThread(true, true);
+                    return;
+                }
                 return;
             }
 
@@ -1934,6 +1979,7 @@ namespace TavernGeminiDesktop
                 HandleTargetLostOnThread("invalid-hwnd");
                 return;
             }
+            CaptureCompanionUserSizeOnThread(true, false);
             SyncDockStateOnThread("poll", false);
         }
 
@@ -1965,10 +2011,16 @@ namespace TavernGeminiDesktop
             bool changed;
             lock (_stateLock)
             {
-                changed = mode != _effectiveMode || reason != _lastReason || actualSide != _actualSide;
+                changed = mode != _effectiveMode
+                    || reason != _lastReason
+                    || actualSide != _actualSide
+                    || _sidebarWidth != _lastEmittedSidebarWidth
+                    || _customHeightDip != _lastEmittedCustomHeight;
                 _effectiveMode = mode;
                 _lastReason = reason;
                 _actualSide = actualSide;
+                _lastEmittedSidebarWidth = _sidebarWidth;
+                _lastEmittedCustomHeight = _customHeightDip;
             }
             if (changed)
             {
@@ -1978,10 +2030,99 @@ namespace TavernGeminiDesktop
                 evt.Add("requestedMode", _requestedMode);
                 evt.Add("reason", reason);
                 evt.Add("side", actualSide);
+                evt.Add("sidebarWidth", _sidebarWidth);
+                evt.Add("customHeight", _customHeightDip);
                 evt.Add("targetHwnd", _targetHwnd.ToInt64());
                 evt.Add("companionHwnd", _companionHwnd.ToInt64());
                 evt.Add("isZoomed", isZoomed);
                 JsonHelper.Emit(evt);
+            }
+        }
+
+        private void ApplyCompanionBoundsOnThread(IntPtr companion, int cx, int cy, int cw, int ch, IntPtr insertAfter, uint extraFlags)
+        {
+            _lastAppliedCompW = cw;
+            _lastAppliedCompH = ch;
+            _lastAppliedBoundsMs = _syncClock.ElapsedMilliseconds;
+            WindowUtils.SetVisibleWindowBounds(companion, cx, cy, cw, ch, insertAfter, extraFlags);
+            bool usedDwm;
+            NativeMethods.RECT actual = WindowUtils.GetVisibleBounds(companion, out usedDwm);
+            if (actual.Width >= 80 && actual.Height >= 40)
+            {
+                _lastAppliedCompW = actual.Width;
+                _lastAppliedCompH = actual.Height;
+            }
+        }
+
+        private void CaptureCompanionUserSizeOnThread(bool emitStateIfChanged, bool bypassCooldown)
+        {
+            if (_effectiveMode != "dock" || _companionHiddenByBridge || _companionInMoveSize || _inMoveSize)
+            {
+                return;
+            }
+            if (_companionHwnd == IntPtr.Zero || !NativeMethods.IsWindow(_companionHwnd) || !NativeMethods.IsWindowVisible(_companionHwnd))
+            {
+                return;
+            }
+            if (NativeMethods.IsIconic(_companionHwnd) || NativeMethods.IsZoomed(_companionHwnd))
+            {
+                return;
+            }
+            if (_targetHwnd == IntPtr.Zero || !NativeMethods.IsWindow(_targetHwnd))
+            {
+                return;
+            }
+            if (!bypassCooldown && (_syncClock.ElapsedMilliseconds - _lastAppliedBoundsMs) < 120)
+            {
+                return;
+            }
+
+            bool usedDwmComp;
+            NativeMethods.RECT cBounds = WindowUtils.GetVisibleBounds(_companionHwnd, out usedDwmComp);
+            if (cBounds.Width < 220 || cBounds.Height < 180)
+            {
+                return;
+            }
+
+            bool widthChanged = _lastAppliedCompW <= 0 || Math.Abs(cBounds.Width - _lastAppliedCompW) > 4;
+            bool heightChanged = _lastAppliedCompH <= 0 || Math.Abs(cBounds.Height - _lastAppliedCompH) > 4;
+            if (!widthChanged && !heightChanged)
+            {
+                return;
+            }
+
+            uint dpi = WindowUtils.SafeGetDpiForWindow(_companionHwnd);
+            if (widthChanged)
+            {
+                _sidebarWidth = Math.Max(220, Math.Min(3200, (int)Math.Round(cBounds.Width * 96.0 / dpi)));
+                _sidebarWidthPx = cBounds.Width;
+                _sidebarSizeDpi = dpi;
+                _lastAppliedCompW = cBounds.Width;
+            }
+            if (heightChanged)
+            {
+                if (!NativeMethods.IsIconic(_targetHwnd) && NativeMethods.IsWindowVisible(_targetHwnd))
+                {
+                    bool usedDwmTarget;
+                    NativeMethods.RECT tBounds = WindowUtils.GetVisibleBounds(_targetHwnd, out usedDwmTarget);
+                    if (tBounds.Height >= 180 && Math.Abs(cBounds.Height - tBounds.Height) <= 12)
+                    {
+                        _customHeightDip = 0;
+                        _customHeightPx = 0;
+                    }
+                    else
+                    {
+                        _customHeightDip = Math.Max(180, Math.Min(3200, (int)Math.Round(cBounds.Height * 96.0 / dpi)));
+                        _customHeightPx = cBounds.Height;
+                        _sidebarSizeDpi = dpi;
+                    }
+                }
+                _lastAppliedCompH = cBounds.Height;
+            }
+
+            if (emitStateIfChanged)
+            {
+                SetDockState(_effectiveMode, _lastReason, _actualSide, NativeMethods.IsZoomed(_targetHwnd));
             }
         }
 
@@ -2022,6 +2163,7 @@ namespace TavernGeminiDesktop
             {
                 if (NativeMethods.IsWindowVisible(companion))
                 {
+                    CaptureCompanionUserSizeOnThread(true, true);
                     NativeMethods.ShowWindow(companion, NativeMethods.SW_HIDE);
                     _companionHiddenByBridge = true;
                 }
@@ -2035,6 +2177,7 @@ namespace TavernGeminiDesktop
             {
                 if (NativeMethods.IsWindowVisible(companion))
                 {
+                    CaptureCompanionUserSizeOnThread(true, true);
                     NativeMethods.ShowWindow(companion, NativeMethods.SW_HIDE);
                     _companionHiddenByBridge = true;
                 }
@@ -2048,6 +2191,7 @@ namespace TavernGeminiDesktop
             {
                 if (NativeMethods.IsWindowVisible(companion))
                 {
+                    CaptureCompanionUserSizeOnThread(true, true);
                     NativeMethods.ShowWindow(companion, NativeMethods.SW_HIDE);
                     _companionHiddenByBridge = true;
                 }
@@ -2059,6 +2203,7 @@ namespace TavernGeminiDesktop
             {
                 if (NativeMethods.IsWindowVisible(companion))
                 {
+                    CaptureCompanionUserSizeOnThread(true, true);
                     NativeMethods.ShowWindow(companion, NativeMethods.SW_HIDE);
                     _companionHiddenByBridge = true;
                 }
@@ -2070,6 +2215,7 @@ namespace TavernGeminiDesktop
             {
                 if (NativeMethods.IsWindowVisible(companion))
                 {
+                    CaptureCompanionUserSizeOnThread(true, true);
                     NativeMethods.ShowWindow(companion, NativeMethods.SW_HIDE);
                     _companionHiddenByBridge = true;
                 }
@@ -2081,6 +2227,7 @@ namespace TavernGeminiDesktop
             {
                 if (NativeMethods.IsWindowVisible(companion))
                 {
+                    CaptureCompanionUserSizeOnThread(true, true);
                     NativeMethods.ShowWindow(companion, NativeMethods.SW_HIDE);
                     _companionHiddenByBridge = true;
                 }
@@ -2099,6 +2246,7 @@ namespace TavernGeminiDesktop
                 JsonHelper.Emit(zoomEvt);
             }
 
+            bool wasHiddenByBridge = _companionHiddenByBridge;
             if (_companionHiddenByBridge)
             {
                 NativeMethods.ShowWindow(companion, NativeMethods.SW_SHOWNOACTIVATE);
@@ -2113,6 +2261,10 @@ namespace TavernGeminiDesktop
 
             if (_requestedMode == "pill" || (isZoomed && _requestedMode == "dock"))
             {
+                if (_effectiveMode == "dock" && !wasHiddenByBridge)
+                {
+                    CaptureCompanionUserSizeOnThread(true, true);
+                }
                 if (shouldMove)
                 {
                     uint dpi = WindowUtils.SafeGetDpiForWindow(target);
@@ -2132,7 +2284,7 @@ namespace TavernGeminiDesktop
                     int py = Math.Max(rcWork.Top + margin, tBounds.Top + margin);
 
                     uint extra = alreadySandwiched ? NativeMethods.SWP_NOZORDER : 0;
-                    WindowUtils.SetVisibleWindowBounds(companion, px, py, pillW, pillH, insertAfter, extra);
+                    ApplyCompanionBoundsOnThread(companion, px, py, pillW, pillH, insertAfter, extra);
                 }
                 else if (!alreadySandwiched)
                 {
@@ -2149,13 +2301,27 @@ namespace TavernGeminiDesktop
             // Standard magnetic side dock with auto-flip inside MONITORINFO.rcWork
             if (shouldMove)
             {
+                if (_companionInMoveSize)
+                {
+                    SetDockState("dock", trigger, _actualSide, isZoomed);
+                    return;
+                }
+                if (!wasHiddenByBridge && _effectiveMode == "dock"
+                    && trigger != "dock" && trigger != "snap-together" && trigger != "set-mode"
+                    && trigger != "minimize-end" && trigger != "uncloaked")
+                {
+                    CaptureCompanionUserSizeOnThread(true, false);
+                }
+
                 NativeMethods.RECT rcWork;
                 NativeMethods.RECT rcMonitor;
                 WindowUtils.GetMonitorWorkArea(target, out rcWork, out rcMonitor);
                 bool usedDwm;
                 NativeMethods.RECT tBounds = WindowUtils.GetVisibleBounds(target, out usedDwm);
                 uint dpi = WindowUtils.SafeGetDpiForWindow(target);
-                int desiredW = Math.Max(220, (int)Math.Round(_sidebarWidth * dpi / 96.0));
+                int desiredW = (_sidebarWidthPx >= 220 && _sidebarSizeDpi == dpi)
+                    ? _sidebarWidthPx
+                    : Math.Max(220, (int)Math.Round(_sidebarWidth * dpi / 96.0));
                 int gapPx = Math.Max(0, (int)Math.Round(_gap * dpi / 96.0));
 
                 int availRight = rcWork.Right - (tBounds.Right + gapPx);
@@ -2164,7 +2330,7 @@ namespace TavernGeminiDesktop
                 string chosenSide = _preferredSide;
                 if (_preferredSide == "left")
                 {
-                    if (availLeft < desiredW && availRight > availLeft)
+                    if (availLeft + 8 < desiredW && availRight > availLeft + 32)
                     {
                         chosenSide = "right";
                     }
@@ -2175,7 +2341,7 @@ namespace TavernGeminiDesktop
                 }
                 else
                 {
-                    if (availRight < desiredW && availLeft > availRight)
+                    if (availRight + 8 < desiredW && availLeft > availRight + 32)
                     {
                         chosenSide = "left";
                     }
@@ -2187,11 +2353,16 @@ namespace TavernGeminiDesktop
                     ? Math.Max(rcWork.Left, tBounds.Left - gapPx - finalW)
                     : Math.Min(rcWork.Right - finalW, tBounds.Right + gapPx);
                 int cy = Math.Max(rcWork.Top, tBounds.Top);
-                int ch = Math.Min(tBounds.Height, rcWork.Bottom - cy);
+                int desiredH = _customHeightDip > 0
+                    ? ((_customHeightPx >= 180 && _sidebarSizeDpi == dpi)
+                        ? _customHeightPx
+                        : Math.Max(180, (int)Math.Round(_customHeightDip * dpi / 96.0)))
+                    : tBounds.Height;
+                int ch = Math.Min(desiredH, rcWork.Bottom - cy);
                 ch = Math.Max(180, ch);
 
                 uint extra = alreadySandwiched ? NativeMethods.SWP_NOZORDER : 0;
-                WindowUtils.SetVisibleWindowBounds(companion, cx, cy, finalW, ch, insertAfter, extra);
+                ApplyCompanionBoundsOnThread(companion, cx, cy, finalW, ch, insertAfter, extra);
                 SetDockState("dock", trigger, chosenSide, isZoomed);
                 return;
             }
@@ -2226,7 +2397,30 @@ namespace TavernGeminiDesktop
                 _targetHwnd = targetHwnd;
                 _companionHwnd = companionHwnd;
                 _preferredSide = (side == "left" || side == "auto") ? side : "right";
-                _sidebarWidth = Math.Max(220, Math.Min(1200, sidebarWidth));
+                _companionInMoveSize = false;
+                _customHeightDip = 0;
+                _customHeightPx = 0;
+                _lastAppliedCompW = 0;
+                _lastAppliedCompH = 0;
+                if (sidebarWidth > 0)
+                {
+                    _sidebarWidth = Math.Max(220, Math.Min(3200, sidebarWidth));
+                    _sidebarWidthPx = 0;
+                }
+                else if (NativeMethods.IsWindowVisible(companionHwnd)
+                    && !NativeMethods.IsIconic(companionHwnd)
+                    && !NativeMethods.IsZoomed(companionHwnd))
+                {
+                    bool usedDwmComp;
+                    NativeMethods.RECT cBounds = WindowUtils.GetVisibleBounds(companionHwnd, out usedDwmComp);
+                    if (cBounds.Width >= 220)
+                    {
+                        uint compDpi = WindowUtils.SafeGetDpiForWindow(companionHwnd);
+                        _sidebarWidth = Math.Max(220, Math.Min(3200, (int)Math.Round(cBounds.Width * 96.0 / compDpi)));
+                        _sidebarWidthPx = cBounds.Width;
+                        _sidebarSizeDpi = compDpi;
+                    }
+                }
                 _gap = Math.Max(0, Math.Min(64, gap));
                 _requestedMode = NormalizeMode(mode, "dock");
                 _lastZoomed = NativeMethods.IsZoomed(targetHwnd);
@@ -2248,6 +2442,9 @@ namespace TavernGeminiDesktop
                 }
                 _targetHwnd = IntPtr.Zero;
                 _companionHwnd = IntPtr.Zero;
+                _companionInMoveSize = false;
+                _lastAppliedCompW = 0;
+                _lastAppliedCompH = 0;
                 _requestedMode = "detached";
                 SetDockState("detached", "undock", _actualSide, false);
             });
@@ -2268,7 +2465,8 @@ namespace TavernGeminiDesktop
                 }
                 if (sidebarWidth > 0)
                 {
-                    _sidebarWidth = Math.Max(220, Math.Min(1200, sidebarWidth));
+                    _sidebarWidth = Math.Max(220, Math.Min(3200, sidebarWidth));
+                    _sidebarWidthPx = 0;
                 }
                 SyncDockStateOnThread("set-mode", true);
             });
@@ -2321,7 +2519,7 @@ namespace TavernGeminiDesktop
                 WindowUtils.SetVisibleWindowBounds(targetHwnd, targetX, rcWork.Top, targetW, workH, NativeMethods.HWND_TOP, 0);
                 bool already;
                 IntPtr insertAfter = WindowUtils.GetSandwichInsertAfter(targetHwnd, companionHwnd, out already);
-                WindowUtils.SetVisibleWindowBounds(
+                ApplyCompanionBoundsOnThread(
                     companionHwnd,
                     compX,
                     rcWork.Top,
@@ -2344,7 +2542,12 @@ namespace TavernGeminiDesktop
                     _targetHwnd = targetHwnd;
                     _companionHwnd = companionHwnd;
                     _preferredSide = chosenSide;
-                    _sidebarWidth = Math.Max(220, Math.Min(1200, sidebarWidth));
+                    _sidebarWidth = Math.Max(220, Math.Min(3200, sidebarWidth));
+                    _sidebarWidthPx = sidePx;
+                    _sidebarSizeDpi = dpi;
+                    _customHeightDip = 0;
+                    _customHeightPx = 0;
+                    _companionInMoveSize = false;
                     _gap = clampedGap;
                     _requestedMode = "dock";
                     _lastZoomed = false;
@@ -2367,6 +2570,7 @@ namespace TavernGeminiDesktop
                 d.Add("side", _actualSide);
                 d.Add("preferredSide", _preferredSide);
                 d.Add("sidebarWidth", _sidebarWidth);
+                d.Add("customHeight", _customHeightDip);
                 d.Add("gap", _gap);
                 d.Add("targetHwnd", _targetHwnd.ToInt64());
                 d.Add("companionHwnd", _companionHwnd.ToInt64());
@@ -4372,7 +4576,7 @@ namespace TavernGeminiDesktop
                 IntPtr target = JsonHelper.GetHwnd(req, "targetHwnd");
                 IntPtr companion = JsonHelper.GetHwnd(req, "companionHwnd");
                 string side = JsonHelper.GetString(req, "side", "right");
-                int width = JsonHelper.GetInt(req, "sidebarWidth", 400);
+                int width = JsonHelper.GetInt(req, "sidebarWidth", 0);
                 int gap = JsonHelper.GetInt(req, "gap", 0);
                 string mode = JsonHelper.GetString(req, "mode", "dock");
                 Dictionary<string, object> status = dock.Dock(target, companion, side, width, gap, mode);

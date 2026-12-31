@@ -208,6 +208,19 @@ function ensureChromiumWarmTheme(profileDir, isEdge = false) {
   }
 }
 
+function readSavedDockWidth() {
+  try {
+    const statePath = path.join(DATA_DIR, 'state.json');
+    if (!exists(statePath)) return null;
+    const saved = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+    const w = Number(saved?.dock?.sidebarWidth);
+    if (Number.isFinite(w) && w >= 220 && w <= 3200) return Math.round(w);
+  } catch {
+    // ignore corrupt or unreadable state.json
+  }
+  return null;
+}
+
 function openAppWindow(url) {
   if (NO_BROWSER) {
     return { info: '已按 --no-browser 跳过自动打开浏览器', pid: null, processName: null, isEdge: false };
@@ -221,10 +234,11 @@ function openAppWindow(url) {
       : path.join(DATA_DIR, 'browser-profile-chrome');
     fs.mkdirSync(profileDir, { recursive: true });
     ensureChromiumWarmTheme(profileDir, isEdge);
+    const savedWidth = readSavedDockWidth();
     const browserArgs = [
       `--app=${url}`,
       `--user-data-dir=${profileDir}`,
-      '--window-size=430,860',
+      `--window-size=${savedWidth || 430},860`,
       '--no-first-run',
       '--no-default-browser-check',
       '--disable-extensions',
@@ -392,6 +406,7 @@ async function autoDockToGemini(port, token, launchMeta = {}) {
       action: 'dock',
       targetHwnd: gemWin.hwnd,
       companionHwnd: selfWin.hwnd,
+      useSavedWidth: true,
     });
     if (dockRes?.bridgeResult?.ok) {
       console.log(`[启动器] 已自动磁吸贴靠到 Gemini 窗口：${gemWin.title || gemWin.hwnd}（伴侣载体：${selfWin.processName}）`);

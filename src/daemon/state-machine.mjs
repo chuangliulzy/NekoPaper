@@ -125,6 +125,7 @@ export class ModeCStateMachine extends EventEmitter {
         targetHwnd: null,
         side: 'right',
         targetTitle: null,
+        sidebarWidth: null,
       },
       pipeline: {
         stage: 'idle',

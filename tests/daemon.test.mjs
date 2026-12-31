@@ -9,6 +9,7 @@ import { FolderChannel, parseReplyEnvelope, splitContentIntoParts } from '../src
 import { createModeCDaemon, injectModeCIntoHtml } from '../src/daemon/server.mjs';
 import { TavernAdapter } from '../src/daemon/tavern-adapter.mjs';
 import {
+  BridgeClient,
   isRegularBrowserWindowTitle,
   isStandaloneCompanionWindow,
   resolveCompanionWindow,
@@ -2013,6 +2014,84 @@ test('MVU stat_data is strictly bound per character card and chat slot across sw
     await rpc('story_app_update_config', { activeCardId: cardAId });
     const backToB = await rpc('story_app_update_config', { activeCardId: cardBId });
     assert.deepEqual(backToB.structuredContent.statData, {});
+  } finally {
+    await daemon.stop();
+    cleanup(root);
+  }
+});
+
+test('magnetic dock persists user-resized sidebarWidth across restarts and preserves live width on manual re-dock', async () => {
+  const root = makeTempDir('tavern-dock-width-test-');
+  const dataDir = path.join(root, 'data');
+  const daemon = await createModeCDaemon({
+    dataDir,
+    port: 0,
+    token: 'dock-width-token',
+    winBridgeExePath: path.join(root, 'missing-bridge.exe'),
+  });
+  const started = await daemon.start();
+  try {
+    // 1. Emit dock-state with user-resized width -> persisted in stateMachine and survives reload
+    daemon.bridge.emit('bridge_event', {
+      event: 'dock-state',
+      mode: 'dock',
+      side: 'right',
+      targetHwnd: 1234,
+      sidebarWidth: 860,
+    });
+    assert.equal(daemon.stateMachine.state.dock.sidebarWidth, 860);
+
+    const reloaded = new ModeCStateMachine({ dataDir });
+    assert.equal(reloaded.state.dock.sidebarWidth, 860);
+
+    // 2. Intercept bridge.dockControl to verify manual dock omits sidebarWidth (keeps live width)
+    const calls = [];
+    daemon.bridge.dockControl = async (opts) => {
+      calls.push(opts);
+      return { ok: true };
+    };
+
+    const dockPost = async (body) => {
+      const res = await fetch(`${started.url}/api/mode-c/dock`, {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer dock-width-token',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(body),
+      });
+      return res.json();
+    };
+
+    await dockPost({ action: 'dock', targetHwnd: 1234, companionHwnd: 5678 });
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].sidebarWidth, undefined);
+
+    // 3. Startup auto-dock with useSavedWidth: true forwards persisted sidebarWidth
+    await dockPost({ action: 'dock', targetHwnd: 1234, companionHwnd: 5678, useSavedWidth: true });
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1].sidebarWidth, 860);
+
+    // 4. BridgeClient.dockControl forwards sidebarWidth when provided and omits it when absent
+    const client = new BridgeClient({ exePath: path.join(root, 'missing-bridge.exe') });
+    const sent = [];
+    client.listWindows = async () => ({
+      ok: true,
+      windows: [
+        { hwnd: 5678, processName: 'chrome', className: 'Chrome_WidgetWin_1', title: 'NekoPaper', isLikelyMainGemini: false },
+      ],
+    });
+    client.sendCommand = async (cmd, params) => {
+      sent.push({ cmd, params });
+      return { ok: true };
+    };
+
+    await client.dockControl({ action: 'dock', targetHwnd: 1234, companionHwnd: 5678, side: 'right', sidebarWidth: 860 });
+    await client.dockControl({ action: 'dock', targetHwnd: 1234, companionHwnd: 5678, side: 'right' });
+    assert.equal(sent.length, 2);
+    assert.equal(sent[0].cmd, 'dock');
+    assert.equal(sent[0].params.sidebarWidth, 860);
+    assert.equal(Object.prototype.hasOwnProperty.call(sent[1].params, 'sidebarWidth'), false);
   } finally {
     await daemon.stop();
     cleanup(root);
