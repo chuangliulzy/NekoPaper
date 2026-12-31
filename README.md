@@ -107,7 +107,7 @@ NekoPaper 采用单仓库自包含设计，内置独立 React 前端源码（`sr
 ### 📖 1. 无印手账白独立窗口与静默后台触发
 - **开箱即纸感**：默认采用 **`muji-white`（无印手账白）** 首帧主题，基于独立配置目录的 Chrome `--app` 窗口（自动回退 Edge，并严格过滤日常 Chrome/Edge 标签页窗口，永不误吸），启动禁用扩展同步弹窗并结合 Win32 DWM 同步着色标题栏。
 - **真正安静的后台发送**：将 Gemini 桌面端保持**最小化**时，原生桥接会通过 `ValuePattern.SetValue` + `ScrollItemPattern.ScrollIntoView()` + `InvokePattern` 直接在后台完成写入与发送，**不弹出窗口、不抢焦点、不碰剪贴板与鼠标**；非最小化处于其他窗口后方时也会临时启用 `no-raise` 保护保持 Z-order 不上浮。
-- **自动磁吸与精细排版**：`npm start` 启动后自动识别 Gemini Desktop 窗口位置并磁吸贴靠在侧边；自由调节页面缩放、正文字号、行距与版心宽度，支持新建与一键切换多玩家人设（Personas）。
+- **自动磁吸（可随时关闭）与精细排版**：`npm start` 启动后默认自动磁吸贴靠在 Gemini Desktop 窗口旁，并自动记住你手动拖拽调整的窗口尺寸；不需要贴靠时可随时在右上角 **「⋯ → 贴靠设置」** 中切换为 **「自由窗」**（也支持切换 `贴左侧` / `贴右侧`）。自由调节页面缩放、正文字号、行距与版心宽度，支持新建与一键切换多玩家人设（Personas）。
 
 ### 🃏 2. SillyTavern 生态深度兼容
 - **角色卡库与多周目存档**：导入标准 PNG（V2/V3）与 JSON 角色卡，支持原地无损更新卡面、设定与内嵌世界书并保留全部周目存档；支持导入 SillyTavern 标准 JSONL 聊天记录。
@@ -156,20 +156,27 @@ npm start
 启动器会自动：
 1. 拉起本地守护进程（`127.0.0.1:19876`）；
 2. 打开独立配置目录的 MUJI 暖米白纸感 Chrome `--app` 窗口并着色标题栏；
-3. 自动磁吸贴靠到当前打开的 Gemini Desktop 窗口旁。
+3. 自动磁吸贴靠到当前打开的 Gemini Desktop 窗口旁（如不需要磁吸，启动后可在右上角 **「⋯ → 贴靠设置」** 切换为 **「自由窗」** 关闭贴靠；在磁吸模式下手动调整窗口大小也会自动记住）。
 
 #### 第 3 步：上传 Skill 到 Gemini Desktop
 仓库内已经直接备好了可上传的成品 Skill：
 - **推荐（文件夹上传）**：在 Gemini Desktop 的 **Skills → Upload skill** 中直接拖入仓库里的 **`generated-skills/tavern-rp-writer/`** 文件夹；
-- **兜底（单文件上传）**：如果拖拽文件夹时遇到校验波动，直接上传 **`generated-skills/tavern-rp-writer-single/SKILL.md`** 单个文件即可。
+- **兜底（手动粘贴 `SKILL.md` + 上传其余文件）**：如果拖拽文件夹时遇到校验波动，可在 Gemini Desktop 中新建 Skill，**手动复制粘贴 `generated-skills/tavern-rp-writer/SKILL.md` 的正文内容，再上传 `generated-skills/tavern-rp-writer/references/` 下的其余 4 个参考文件**（`folder-protocol.md`、`output-contract.md`、`story-writer-enhanced.md`、`usage-guide.md`）。
 
 > [!IMPORTANT]
-> Gemini Desktop 的 **Upload skill** 接收的是**文件夹**或**单个 `SKILL.md` 文件**，**不要**直接上传 `.zip` 压缩包。后续仅在你在 NekoPaper 右上角「Skill」面板里调整过写作预设时才需要点 **「导出文件夹（推荐）」** 重新覆盖上传；**切换角色卡或在「传输与挂载目录」抽屉开关核验码均无需重新上传 Skill**。
+> 后续仅在你在 NekoPaper 右上角「Skill」面板里调整过写作预设时才需要点 **「导出文件夹（推荐）」** 重新覆盖上传；**切换角色卡或在「传输与挂载目录」抽屉开关核验码均无需重新上传 Skill**。
 
 #### 第 4 步：挂载通信目录并开始演绎
 1. 仓库已预置好空的 **`relay-folder/`** 目录结构（内含 `to_gemini/`、`from_gemini/`、`archive/`），无需手动新建。你可以在 NekoPaper 面板的 **「⋯ → 传输与目录」** 中点 **「复制路径」** 一键复制本机 `relay-folder/` 绝对路径（确保仓库位于纯本地磁盘，而非 OneDrive 等云盘同步目录内）。
 2. 在 Gemini Desktop 切换到 **`Task`** 模式，打开 **`Connected folders`**，直接粘贴路径或选中项目根目录下的 **`relay-folder/`** 完成挂载。**建议将 Gemini 桌面端保持最小化**，发送触发词时即可全程后台静默完成、完全不弹窗。
 3. 在 NekoPaper 面板导入你的角色卡、预设与世界书，在输入框发话后，NekoPaper 会自动将上下文按 `≤ 40 KB / ≤ 650 行` 顺序分片写入 `to_gemini/turn_<nonce>_part01..NN.md`，并通过原生桥接静默触发 `@tavern-rp-writer`；回包落盘后自动校验入库并渲染在纸面阅读器中。
+
+#### 可选进阶：手机后台推送提醒（iOS / Android）
+在 **桌面端或已配对手机端** 进入 **「状态与设置 → 外部连接 → 手机后台推送提醒」** 开启后，手机发完消息即可切去其他 App 或锁屏，电脑写完自动弹窗并点击一键回跳阅读：
+- **iOS（Bark）**：App Store 免费下载 **「Bark - 给你的手机发推送」**，允许通知后复制首页链接（`https://api.day.app/你的Key/`）粘贴保存并点测试即可。
+- **Android（ntfy）**：安装开源 **`ntfy`** App 订阅一个随机私密主题，通道选 `ntfy` 填入 `https://ntfy.sh/你的主题名` 保存测试（无谷歌框架的国产机在 `ntfy` 中开启「即时投递」并允许后台运行）。
+- **通用 Webhook**：向目标 URL 发送 JSON POST（含 `title / body / text / content / clickUrl`），便于对接自定义机器人或自动化工具。
+- **默认省心项**：默认仅推角色名与楼层号（不外发正文）、仅手机发起回合触发；回跳地址留空即自动跟踪手机当前可达地址（不含 `#k=` 密钥）。
 
 ---
 
