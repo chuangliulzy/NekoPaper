@@ -1,0 +1,36 @@
+NekoPaper (Tavern-Gemini-Desktop)
+Copyright 2026-2027 chuangliulzy
+https://github.com/chuangliulzy/NekoPaper
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+===============================================================================
+Third-Party & Upstream Attribution
+===============================================================================
+
+This project includes and modifies components derived from:
+
+  Tavern-In-AGY
+  Copyright 2026 FACK-ANTHROPEEC
+  https://github.com/FACK-ANTHROPEEC/Tavern-In-AGY
+  Licensed under the Apache License, Version 2.0
+
+Derived and modified directories:
+  - src/core/
+  - src/ui/
+  - vendor/tavern-dist/
+
+Summary of major modifications made in NekoPaper:
+  - Adapted the standalone React UI and core runtime to run with the local
+    Mode C daemon (127.0.0.1:19876) and Gemini Desktop App (Task mode,
+    Connected folders, and Skills) instead of Antigravity MCP host hooks.
+  - Set MUJI Notebook White (`muji-white`) as the default UI theme, refined
+    responsive/high-DPI layouts, and added unified active regex management
+    (`src/ui/ActiveRegexModal.tsx`) and mobile push notification settings
+    (`src/ui/MobilePushSettings.tsx`).
+  - Enforced strict per-card and per-chat-slot isolation for MVU `stat_data`
+    and session state, filtered disabled helper scripts across the pipeline,
+    and optimized LAN mobile companion PWA performance (ETag 304 caching,
+    gzip-before-encrypt ChaCha20-Poly1305 E2EE, and fast Poly1305).
+  - Added new NekoPaper-original components in `src/daemon/`, `src/ui-host/`,
+    `src/skills/`, `native/GeminiWinBridge.cs`, `scripts/`, and `tests/`.

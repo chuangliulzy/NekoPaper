@@ -233,3 +233,9 @@ npm run build:win-bridge # 重新编译 Windows 原生窗口桥接器 native/Gem
 - **MagVarUpdate (MVU)** — 基于 RFC 6902 JSON Patch 的剧情状态变量机制
 - **ST-Prompt-Template (EJS)** — 动态世界书与提示词模板规范
 - **JS-Slash-Runner (`TavernHelper`)** — 酒馆前端互动脚本与美化卡兼容生态
+
+---
+
+## 📄 开源协议
+
+本项目以 **[Apache License 2.0](./LICENSE)** 开源发布。包含并修改自 [**FACK-ANTHROPEEC/Tavern-In-AGY**](https://github.com/FACK-ANTHROPEEC/Tavern-In-AGY)（Apache-2.0）的部分源码与核心运行时，上游版权保留与主要变更说明详见 **[NOTICE](./NOTICE)**。
