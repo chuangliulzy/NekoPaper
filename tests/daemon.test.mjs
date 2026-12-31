@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -8,6 +9,8 @@ import { ModeCStateMachine } from '../src/daemon/state-machine.mjs';
 import { FolderChannel, parseReplyEnvelope, splitContentIntoParts } from '../src/daemon/folder-channel.mjs';
 import { createModeCDaemon, injectModeCIntoHtml } from '../src/daemon/server.mjs';
 import { TavernAdapter } from '../src/daemon/tavern-adapter.mjs';
+import { MobileNotifier, normalizeBarkEndpointUrl, encodeRfc2047Header, resolveSafeReturnUrl } from '../src/daemon/notifier.mjs';
+import { BLOCKED_COMPANION_ACTIONS } from '../vendor/tavern-dist/agy/companion-web.js';
 import {
   BridgeClient,
   isRegularBrowserWindowTitle,
@@ -2094,6 +2097,316 @@ test('magnetic dock persists user-resized sidebarWidth across restarts and prese
     assert.equal(Object.prototype.hasOwnProperty.call(sent[1].params, 'sidebarWidth'), false);
   } finally {
     await daemon.stop();
+    cleanup(root);
+  }
+});
+
+test('sessionState (基础状态栏) is strictly bound per card/slot, captures same-turn summary, self-heals stale statsSnapshot.summary, and supports reset', async () => {
+  const root = makeTempDir('tavern-session-state-bind-test-');
+  const dataDir = path.join(root, 'data');
+  const daemon = await createModeCDaemon({
+    dataDir,
+    port: 0,
+    token: 'session-state-token',
+    winBridgeExePath: path.join(root, 'missing-bridge.exe'),
+  });
+  const started = await daemon.start();
+  try {
+    const rpc = async (action, params = {}) => {
+      const res = await fetch(`${started.url}/api/rpc`, {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer session-state-token',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ action, params }),
+      });
+      return res.json();
+    };
+
+    const cardARes = await rpc('story_app_import_card', {
+      json: JSON.stringify({
+        spec: 'chara_card_v2',
+        data: { name: '状态测试卡A', description: 'A', first_mes: 'A开场' },
+      }),
+    });
+    const cardAId = cardARes.structuredContent.config.activeCardId;
+
+    // 1. Commit Turn #1 on Card A with <memory_summary> -> same-turn snapshot captures summary (no 1-turn lag)
+    const commitA1 = daemon.tavern.commitReply({
+      userInput: '推进剧情',
+      replyText: '正文内容A。<memory_summary>A卡第一楼摘要</memory_summary>',
+      turnNonce: 'tn_ss_a1',
+    });
+    assert.equal(commitA1.ok, true);
+    assert.equal(commitA1.turn.statsSnapshot.summary, 'A卡第一楼摘要');
+    const bootA1 = await rpc('story_app_bootstrap', {});
+    assert.equal(bootA1.structuredContent.sessionState.summary, 'A卡第一楼摘要');
+
+    // 2. Import Card B (0 turns) -> sessionState.summary clears to ''
+    const cardBRes = await rpc('story_app_import_card', {
+      json: JSON.stringify({
+        spec: 'chara_card_v2',
+        data: { name: '状态测试卡B', description: 'B', first_mes: 'B开场' },
+      }),
+    });
+    const cardBId = cardBRes.structuredContent.config.activeCardId;
+    assert.equal(cardBRes.structuredContent.sessionState.summary, '');
+
+    // 3. Switch back to Card A -> restores 'A卡第一楼摘要'
+    const backA = await rpc('story_app_update_config', { activeCardId: cardAId });
+    assert.equal(backA.structuredContent.sessionState.summary, 'A卡第一楼摘要');
+
+    // 4. Editing Turn #1 summary immediately updates sessionState.summary
+    const edited = await rpc('story_app_edit_turn_summary', {
+      turnId: commitA1.turn.turnId,
+      summary: 'A卡第一楼摘要（已编辑）',
+    });
+    assert.ok(!edited.isError);
+    assert.equal(edited.structuredContent.sessionState.summary, 'A卡第一楼摘要（已编辑）');
+
+    // 5. Simulate pre-fix contamination on Card B: Turn #1 has no memorySummary, but statsSnapshot has leaked fields
+    await rpc('story_app_update_config', { activeCardId: cardBId });
+    const commitB1 = daemon.tavern.commitReply({
+      userInput: 'B开局',
+      replyText: 'B卡正文，不含摘要标签。',
+      turnNonce: 'tn_ss_b1',
+    });
+    assert.equal(commitB1.ok, true);
+
+    const storyKeyB = daemon.tavern.getActiveStoryKey();
+    const turnsB = daemon.tavern.storyLog.readTurns(storyKeyB);
+    turnsB[0].statsSnapshot = { location: '污染地点', summary: '来自A卡的串台摘要' };
+    daemon.tavern.storyLog.replaceTurns(storyKeyB, turnsB);
+
+    const sessionPath = path.join(daemon.tavern.tavernDataDir, 'sessions', 'default.json');
+    const rawSession = JSON.parse(fs.readFileSync(sessionPath, 'utf8'));
+    rawSession.statDataStoryKey = storyKeyB;
+    rawSession.state = { ...(rawSession.state || {}), location: '污染地点', summary: '来自A卡的串台摘要' };
+    delete rawSession.sessionStateBoundVersion;
+    fs.writeFileSync(sessionPath, JSON.stringify(rawSession, null, 2), 'utf8');
+
+    // Fresh adapter init() scrubs leaked summary automatically
+    const freshAdapter = new TavernAdapter({ tavernDataDir: daemon.tavern.tavernDataDir });
+    await freshAdapter.init();
+    const healedB = freshAdapter.buildBootstrapPayload();
+    assert.equal(healedB.sessionState.summary, '');
+
+    // Reset basic state clears contaminated location and prevents resurrection across switches
+    const resetB = await rpc('story_app_reset_session_state', {});
+    assert.ok(!resetB.isError);
+    assert.equal(resetB.structuredContent.sessionState.location, '');
+    assert.equal(resetB.structuredContent.sessionState.summary, '');
+    assert.equal(resetB.structuredContent.storyTurns[0].narrative, 'B卡正文，不含摘要标签。');
+
+    await rpc('story_app_update_config', { activeCardId: cardAId });
+    const backB = await rpc('story_app_update_config', { activeCardId: cardBId });
+    assert.equal(backB.structuredContent.sessionState.location, '');
+    assert.equal(backB.structuredContent.sessionState.summary, '');
+    assert.equal(backB.structuredContent.storyTurns[0].narrative, 'B卡正文，不含摘要标签。');
+  } finally {
+    await daemon.stop();
+    cleanup(root);
+  }
+});
+
+test('mobile push notifier supports Bark/ntfy/webhook, privacy mode, triggerScope, deduplication, and never leaks E2EE hash', async () => {
+  // 1. Authenticated mobile companion can configure push alerts, while companion server/secret actions stay blocked
+  assert.equal(BLOCKED_COMPANION_ACTIONS.has('story_app_get_mobile_push'), false);
+  assert.equal(BLOCKED_COMPANION_ACTIONS.has('story_app_update_mobile_push'), false);
+  assert.equal(BLOCKED_COMPANION_ACTIONS.has('story_app_test_mobile_push'), false);
+  assert.equal(BLOCKED_COMPANION_ACTIONS.has('story_app_update_companion_web'), true);
+  assert.equal(BLOCKED_COMPANION_ACTIONS.has('story_app_rotate_companion_secret'), true);
+
+  // 2. Bark URL normalization & safe return URL hash stripping
+  assert.equal(
+    normalizeBarkEndpointUrl('https://api.day.app/myKey/这里改成你自己的推送内容/'),
+    'https://api.day.app/myKey',
+  );
+  assert.equal(
+    resolveSafeReturnUrl({ lanUrls: ['http://10.0.0.5:19877/#k=SECRET'], pairUrl: 'http://10.0.0.5:19877/#k=SECRET' }, ''),
+    'http://10.0.0.5:19877/',
+  );
+  assert.equal(
+    resolveSafeReturnUrl(
+      {
+        lastClientUrl: 'http://192.168.10.22:19877/#k=SECRET',
+        lanUrls: ['http://10.0.0.5:19877/'],
+      },
+      '',
+    ),
+    'http://192.168.10.22:19877/',
+  );
+  assert.equal(
+    resolveSafeReturnUrl(
+      {
+        lastClientUrl: 'http://192.168.10.22:19877/',
+        lanUrls: ['http://10.0.0.5:19877/'],
+      },
+      'https://custom.example.com/#k=SECRET',
+    ),
+    'https://custom.example.com/',
+  );
+  assert.ok(encodeRfc2047Header('NekoPaper · 测试角色').startsWith('=?UTF-8?B?'));
+
+  // 3. Spin up local mock receiver (zero external network traffic)
+  const received = [];
+  const mockServer = http.createServer((req, res) => {
+    let body = '';
+    req.setEncoding('utf8');
+    req.on('data', (c) => { body += c; });
+    req.on('end', () => {
+      received.push({ method: req.method, url: req.url, headers: req.headers, body });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('{"code":200}');
+    });
+  });
+  await new Promise((resolve) => mockServer.listen(0, '127.0.0.1', resolve));
+  const mockPort = mockServer.address().port;
+
+  const root = makeTempDir('tavern-mobile-push-test-');
+  const dataDir = path.join(root, 'data');
+  const daemon = await createModeCDaemon({
+    dataDir,
+    port: 0,
+    token: 'push-test-token',
+    winBridgeExePath: path.join(root, 'missing-bridge.exe'),
+  });
+  const started = await daemon.start();
+  try {
+    const rpc = async (action, params = {}) => {
+      const res = await fetch(`${started.url}/api/rpc`, {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer push-test-token',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ action, params }),
+      });
+      return res.json();
+    };
+
+    // Save Bark config with placeholder tail -> auto-normalized & persisted
+    const saveBark = await rpc('story_app_update_mobile_push', {
+      enabled: true,
+      provider: 'bark',
+      endpointUrl: `http://127.0.0.1:${mockPort}/myKey/这里改成你自己的推送内容`,
+      triggerScope: 'companion',
+      privacyMode: true,
+      clickUrlOverride: 'http://10.0.0.8:19877/#k=NEVER_LEAK',
+    });
+    assert.ok(!saveBark.isError);
+    assert.equal(saveBark.structuredContent.config.endpointUrl, `http://127.0.0.1:${mockPort}/myKey`);
+    assert.equal(saveBark.structuredContent.config.clickUrlOverride, 'http://10.0.0.8:19877/');
+
+    // Reload notifier from disk to verify persistence
+    const reloaded = new MobileNotifier({ dataDir });
+    assert.equal(reloaded.getConfig().endpointUrl, `http://127.0.0.1:${mockPort}/myKey`);
+    assert.equal(reloaded.getConfig().enabled, true);
+
+    // Send test notification
+    const testBark = await rpc('story_app_test_mobile_push', {});
+    assert.ok(!testBark.isError);
+    assert.equal(received.length, 1);
+    assert.equal(received[0].url, '/myKey');
+    const barkJson = JSON.parse(received[0].body);
+    assert.equal(barkJson.group, 'NekoPaper');
+    assert.equal(barkJson.level, 'timeSensitive');
+    assert.equal(barkJson.url, 'http://10.0.0.8:19877/');
+    assert.equal(barkJson.url.includes('#k='), false);
+
+    // triggerScope: 'companion' skips desktop turn ('send') and fires for 'companion'
+    const desktopSkip = await daemon.notifier.notifyTurnCompleted({
+      turnNonce: 'tn_desk_1',
+      trigger: 'send',
+      cardName: '测试角色',
+      floorIndex: 1,
+      narrative: '秘密剧情正文',
+    });
+    assert.equal(desktopSkip.skipped, true);
+    assert.equal(received.length, 1);
+
+    const mobileOk = await daemon.notifier.notifyTurnCompleted({
+      turnNonce: 'tn_mob_1',
+      trigger: 'companion',
+      cardName: '测试角色',
+      floorIndex: 2,
+      narrative: '秘密剧情正文',
+    });
+    assert.equal(mobileOk.ok, true);
+    assert.equal(received.length, 2);
+    const mobJson = JSON.parse(received[1].body);
+    assert.equal(mobJson.body.includes('秘密剧情正文'), false);
+    assert.equal(mobJson.body.includes('#2'), true);
+
+    // Deduplicate same turnNonce
+    const mobileDup = await daemon.notifier.notifyTurnCompleted({
+      turnNonce: 'tn_mob_1',
+      trigger: 'companion',
+      cardName: '测试角色',
+      floorIndex: 2,
+      narrative: '秘密剧情正文',
+    });
+    assert.equal(mobileDup.duplicate, true);
+    assert.equal(received.length, 2);
+
+    // Non-privacy mode includes sanitized excerpt
+    daemon.notifier.updateConfig({ privacyMode: false, triggerScope: 'all' });
+    await daemon.notifier.notifyTurnCompleted({
+      turnNonce: 'tn_all_1',
+      trigger: 'send',
+      cardName: '测试角色',
+      floorIndex: 3,
+      narrative: '<think>思考</think>雨夜推开了木门。<memory_summary>摘要</memory_summary>',
+    });
+    const nonPriv = JSON.parse(received[2].body);
+    assert.equal(nonPriv.body.includes('雨夜推开了木门'), true);
+    assert.equal(nonPriv.body.includes('思考'), false);
+
+    // ntfy encodes Chinese title with RFC 2047 and passes Bearer + Click
+    daemon.notifier.updateConfig({
+      provider: 'ntfy',
+      endpointUrl: `http://127.0.0.1:${mockPort}/my-topic`,
+      authToken: 'secret-ntfy-tok',
+      privacyMode: true,
+    });
+    const ntfyRes = await daemon.notifier.notifyTurnCompleted({
+      turnNonce: 'tn_ntfy_1',
+      trigger: 'companion',
+      cardName: '中文角色',
+      floorIndex: 4,
+      narrative: '正文',
+    });
+    assert.equal(ntfyRes.ok, true);
+    const getNtfy = await rpc('story_app_get_mobile_push', {});
+    assert.equal(getNtfy.structuredContent.config.hasAuthToken, true);
+    assert.equal(Object.prototype.hasOwnProperty.call(getNtfy.structuredContent.config, 'authToken'), false);
+    assert.equal(received[3].url, '/my-topic');
+    assert.ok(received[3].headers.title.startsWith('=?UTF-8?B?'));
+    assert.equal(received[3].headers.authorization, 'Bearer secret-ntfy-tok');
+    assert.equal(received[3].headers.click, 'http://10.0.0.8:19877/');
+
+    // webhook sends structured JSON payload
+    daemon.notifier.updateConfig({
+      provider: 'webhook',
+      endpointUrl: `http://127.0.0.1:${mockPort}/hook`,
+    });
+    const hookRes = await daemon.notifier.notifyTurnCompleted({
+      turnNonce: 'tn_hook_1',
+      trigger: 'companion',
+      cardName: '测试角色',
+      floorIndex: 5,
+      narrative: '正文',
+    });
+    assert.equal(hookRes.ok, true);
+    const hookJson = JSON.parse(received[4].body);
+    assert.equal(hookJson.event, 'turn_completed');
+    assert.equal(hookJson.floorIndex, 5);
+    assert.equal(hookJson.app, 'NekoPaper');
+    assert.ok(hookJson.text && hookJson.content);
+  } finally {
+    await daemon.stop();
+    await new Promise((resolve) => mockServer.close(resolve));
     cleanup(root);
   }
 });

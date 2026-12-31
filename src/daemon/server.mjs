@@ -17,6 +17,7 @@ import {
 } from './tavern-adapter.mjs';
 import { FolderChannel } from './folder-channel.mjs';
 import { BridgeClient } from './bridge-client.mjs';
+import { MobileNotifier } from './notifier.mjs';
 import {
   BUILTIN_WRITING_PRESETS,
   buildSingleSkillMd,
@@ -151,6 +152,9 @@ export async function createModeCDaemon(overrides = {}) {
 
   const tavern = new TavernAdapter({ tavernDataDir: config.tavernDataDir });
   await tavern.init();
+
+  const notifier = new MobileNotifier({ dataDir: config.dataDir });
+  tavern.attachMobileNotifier(notifier);
 
   const folder = new FolderChannel({
     canonicalDataDir: config.dataDir,
@@ -310,6 +314,13 @@ export async function createModeCDaemon(overrides = {}) {
           if (folderReadErrRe.test(extracted)) {
             stopAutoReadback();
             stateMachine.advanceStage('error', 'Gemini 未能读取或写入文件（请检查左侧提示并调整内容后重试）', extracted.slice(0, 180));
+            void notifier.notifyTurnError({
+              turnNonce,
+              trigger: stateMachine.state.inFlightTurn?.trigger,
+              reason: 'Gemini 未能读取或写入回复文件',
+              cardName: tavern.getActiveCard()?.name || null,
+              companionStatus: tavern.getCompanionWebStatus(),
+            });
             return;
           }
           // Advance baseline so we never re-click Copy & churn the clipboard on the same old receipt
@@ -470,6 +481,16 @@ export async function createModeCDaemon(overrides = {}) {
     stopAutoReadback();
     tavern.companionWeb?.notifyStateChanged();
 
+    void notifier.notifyTurnCompleted({
+      turnNonce: guard.nonce,
+      trigger: effectiveTrigger,
+      mode: effectiveMode,
+      cardName: tavern.getActiveCard()?.name || null,
+      floorIndex: res.turn?.index ?? tavern.getStoryRevision().floorCount,
+      narrative: res.turn?.narrative || res.replyText || '',
+      companionStatus: tavern.getCompanionWebStatus(),
+    });
+
     broadcastSse('story_updated', {
       source,
       mode: effectiveMode,
@@ -608,6 +629,13 @@ export async function createModeCDaemon(overrides = {}) {
     const errMsg = `分片全读核验未通过（仅核验 ${verification.matchedCount}/${verification.expectedCount} 份，漏读：${missingNames}）。已拦截入库，请点「补读重试」或「仍采用此回复」。`;
     stateMachine.updateFolderState({ lastError: errMsg });
     stateMachine.advanceStage('error', errMsg, errMsg);
+    void notifier.notifyTurnError({
+      turnNonce,
+      trigger: stateMachine.state.inFlightTurn?.trigger,
+      reason: '分片核验未通过，需人工确认',
+      cardName: tavern.getActiveCard()?.name || null,
+      companionStatus: tavern.getCompanionWebStatus(),
+    });
     broadcastSse('mode_c_state', getFullState());
   });
 
@@ -1755,16 +1783,29 @@ export async function createModeCDaemon(overrides = {}) {
             bridge.isExePresent() &&
             res.autoSent === false;
           if (bridgeAutoFailed) {
+            const failedNonce = stateMachine.state.inFlightTurn?.turnNonce || next.id;
             stateMachine.cancelActiveTurn('手机伴侣自动发送至 Gemini 桌面端失败，已复位');
-            cw.reportDesktopSendOutcome(
-              next.id,
-              false,
-              res.autoSendError || '未能自动发送到 Gemini 桌面端，请确认 Gemini 窗口未最小化后重试。',
-            );
+            const errReason = res.autoSendError || '未能自动发送到 Gemini 桌面端，请确认 Gemini 窗口状态后重试。';
+            cw.reportDesktopSendOutcome(next.id, false, errReason);
+            void notifier.notifyTurnError({
+              turnNonce: failedNonce,
+              trigger: 'companion',
+              reason: errReason,
+              cardName: tavern.getActiveCard()?.name || null,
+              companionStatus: tavern.getCompanionWebStatus(),
+            });
           } else if (res && res.ok) {
             cw.reportDesktopSendOutcome(next.id, true);
           } else {
-            cw.reportDesktopSendOutcome(next.id, false, res?.error || '电脑端发起演绎失败');
+            const errReason = res?.error || '电脑端发起演绎失败';
+            cw.reportDesktopSendOutcome(next.id, false, errReason);
+            void notifier.notifyTurnError({
+              turnNonce: stateMachine.state.inFlightTurn?.turnNonce || next.id,
+              trigger: 'companion',
+              reason: errReason,
+              cardName: tavern.getActiveCard()?.name || null,
+              companionStatus: tavern.getCompanionWebStatus(),
+            });
           }
         })
         .catch((err) => {
@@ -1809,6 +1850,7 @@ export async function createModeCDaemon(overrides = {}) {
     tavern,
     folder,
     bridge,
+    notifier,
     start,
     stop,
     getFullState,

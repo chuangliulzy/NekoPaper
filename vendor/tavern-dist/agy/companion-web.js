@@ -283,6 +283,7 @@ export class CompanionWebManager {
     cachedHtmlKey = '';
     cachedHtmlPlain = null;
     cachedHtmlGzip = null;
+    lastClientUrl = null;
     constructor(opts) {
         this.opts = opts;
         this.tunnel = new CloudflareQuickTunnelManager(opts.storage.rootDir, () => {
@@ -761,6 +762,7 @@ export class CompanionWebManager {
                 this.sendJson(res, 401, { error: 'Unauthorized: please pair your device first' });
                 return;
             }
+            this.recordClientBaseUrl(req);
             if (method === 'GET' && pathname === '/api/status') {
                 this.sendEncryptedJson(res, 200, {
                     ok: true,
@@ -1054,6 +1056,26 @@ export class CompanionWebManager {
             srv.close(() => resolve());
         });
     }
+    recordClientBaseUrl(req) {
+        try {
+            const fwdHost = String(req.headers['x-forwarded-host'] ?? '').split(',')[0].trim();
+            const rawHost = fwdHost || String(req.headers.host ?? '').trim();
+            if (!rawHost || /[\s/\\@]/.test(rawHost))
+                return;
+            const proto = String(req.headers['x-forwarded-proto'] ?? '').split(',')[0].trim().toLowerCase() === 'https'
+                ? 'https'
+                : 'http';
+            const parsed = new URL(`${proto}://${rawHost}/`);
+            const hostLower = parsed.hostname.toLowerCase();
+            if (hostLower === '127.0.0.1' || hostLower === 'localhost' || hostLower === '::1' || hostLower === '[::1]') {
+                return;
+            }
+            this.lastClientUrl = `${parsed.origin}/`;
+        }
+        catch {
+            // ignore malformed Host headers
+        }
+    }
     getStatus() {
         const cfg = resolveCompanionWebConfig(this.opts.storage.getConfig().companionWeb);
         const running = Boolean(this.server && this.runningConfig);
@@ -1075,6 +1097,7 @@ export class CompanionWebManager {
                 qrSvg: null,
                 connectedClients: 0,
                 desktopRelayOnline: false,
+                lastClientUrl: this.lastClientUrl,
                 publicTunnelEnabled: Boolean(cfg.publicTunnel),
                 tunnelState: 'off',
                 tunnelUrl: null,
@@ -1115,6 +1138,7 @@ export class CompanionWebManager {
             qrSvg,
             connectedClients: this.sseClients.size,
             desktopRelayOnline: this.isDesktopRelayOnline(),
+            lastClientUrl: this.lastClientUrl,
             publicTunnelEnabled: Boolean(cfg.publicTunnel),
             tunnelState: tunnelSnap.state,
             tunnelUrl: tunnelSnap.url,

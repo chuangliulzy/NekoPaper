@@ -9,6 +9,7 @@ const DEFAULT_MODE_C_COMPANION_PORT = 19877;
 const FORBIDDEN_MODE_C_COMPANION_PORTS = new Set([18765, 19876]);
 
 const DEFAULT_SESSION_ID = 'default';
+const SESSION_STATE_BOUND_VERSION = 2;
 const MAX_PENDING_UPLOADS = 16;
 const MAX_UPLOAD_TOTAL_BYTES = 64 * 1024 * 1024;
 const UPLOAD_TTL_MS = 10 * 60_000;
@@ -297,7 +298,12 @@ export class TavernAdapter {
     this.canceledSubmissions = new Set();
     this.pendingUploads = new Map();
     this.companionWeb = null;
+    this.mobileNotifier = null;
     this.requestReassembler = null;
+  }
+
+  attachMobileNotifier(notifier) {
+    this.mobileNotifier = notifier || null;
   }
 
   _normalizeModeCCompanionConfig(raw) {
@@ -559,6 +565,11 @@ export class TavernAdapter {
     }
     const lastTurn = turns[turns.length - 1];
     const lastState = [...turns].reverse().find((t) => t.statsSnapshot)?.statsSnapshot;
+    const latestTurnSummary =
+      [...turns]
+        .reverse()
+        .find((t) => typeof t.memorySummary === 'string' && t.memorySummary.trim())
+        ?.memorySummary.trim() || '';
     const lastTurnWithStat = [...turns]
       .reverse()
       .find((t) => t.statData && (t.statDataReplaced || Object.keys(t.statData).length > 0));
@@ -605,7 +616,12 @@ export class TavernAdapter {
     }
 
     session.statDataStoryKey = storyKey;
-    session.state = { ...this.core.createDefaultState(), ...(lastState || {}) };
+    session.state = {
+      ...this.core.createDefaultState(),
+      ...(lastState || {}),
+      summary: latestTurnSummary,
+    };
+    session.sessionStateBoundVersion = SESSION_STATE_BOUND_VERSION;
     session.latestOptions = lastTurn?.options ?? [];
     session.turnCount = turns.length;
     session.storyContextEpoch = (session.storyContextEpoch ?? 0) + 1;
@@ -616,7 +632,10 @@ export class TavernAdapter {
   _ensureSessionSynced(config = this.storage.getConfig()) {
     const storyKey = this.getActiveStoryKey(config);
     const session = this.storage.getSession(DEFAULT_SESSION_ID);
-    if (session.statDataStoryKey !== storyKey) {
+    if (
+      session.statDataStoryKey !== storyKey ||
+      session.sessionStateBoundVersion !== SESSION_STATE_BOUND_VERSION
+    ) {
       return this._syncSessionToStoryKey(config, storyKey);
     }
     return session;
@@ -1498,6 +1517,14 @@ export class TavernAdapter {
       mvuRes.displayText !== undefined ? this.core.stripPromptOptionBlocks(mvuRes.displayText) : undefined;
     const text = this.core.storyTurnText(strippedForTurn, strippedDisplay);
 
+    session.state = {
+      ...this.core.createDefaultState(),
+      ...(session.state || {}),
+      updatedAt: new Date().toISOString(),
+      ...(text.memorySummary ? { summary: text.memorySummary } : {}),
+    };
+    session.sessionStateBoundVersion = SESSION_STATE_BOUND_VERSION;
+
     const turn = this.storyLog.appendTurn(storyKey, {
       userMessage: userInput ? String(userInput).trim() : undefined,
       userName,
@@ -1509,8 +1536,6 @@ export class TavernAdapter {
       options: extractedOptions.length > 0 ? extractedOptions : undefined,
     });
 
-    session.state.updatedAt = new Date().toISOString();
-    if (text.memorySummary) session.state.summary = text.memorySummary;
     session.turnCount = this.storyLog.readTurns(storyKey).length;
     if (extractedOptions.length > 0) session.latestOptions = extractedOptions;
     this.storage.saveSession(session);
@@ -2634,8 +2659,14 @@ export class TavernAdapter {
               (params.index !== undefined && t.index === Number(params.index)),
           );
           if (idx < 0) return fail('未找到目标楼层');
-          turns[idx].memorySummary = typeof params.summary === 'string' ? params.summary : '';
+          const nextSummary = typeof params.summary === 'string' ? params.summary : '';
+          turns[idx].memorySummary = nextSummary;
+          if (turns[idx].statsSnapshot && typeof turns[idx].statsSnapshot === 'object') {
+            turns[idx].statsSnapshot = { ...turns[idx].statsSnapshot, summary: nextSummary };
+          }
           this.storyLog.replaceTurns(storyKey, turns);
+          this._syncSessionToStoryKey(cfg, storyKey);
+          this.companionWeb?.notifyStateChanged();
           return ok(this.buildBootstrapPayload());
         }
 
@@ -2789,6 +2820,23 @@ export class TavernAdapter {
             this.buildBootstrapPayload(),
             Object.keys(nextStatData).length > 0 ? '已重置为当前角色卡初始 MVU 变量' : '已清空当前角色卡 MVU 变量',
           );
+        }
+
+        case 'story_app_reset_session_state': {
+          const cfg = this.storage.getConfig();
+          const storyKey = this.getActiveStoryKey(cfg);
+          const turns = this.storyLog.readTurns(storyKey);
+          if (turns.length > 0) {
+            const cleanedTurns = turns.map((turn) => {
+              if (!turn || typeof turn !== 'object' || !('statsSnapshot' in turn)) return turn;
+              const { statsSnapshot: _omitted, ...rest } = turn;
+              return rest;
+            });
+            this.storyLog.replaceTurns(storyKey, cleanedTurns);
+          }
+          this._syncSessionToStoryKey(cfg, storyKey);
+          this.companionWeb?.notifyStateChanged();
+          return ok(this.buildBootstrapPayload(), '已重置当前角色卡基础状态栏');
         }
 
         case 'story_app_set_chat_variables': {
@@ -3123,6 +3171,54 @@ export class TavernAdapter {
             this.companionWeb.reportDesktopSendOutcome(params.id, Boolean(params.ok), params.error ? String(params.error) : undefined);
           }
           return ok({ ok: true });
+        }
+
+        case 'story_app_get_mobile_push': {
+          if (!this.mobileNotifier) {
+            return ok({ supported: false });
+          }
+          return ok({
+            supported: true,
+            config: this.mobileNotifier.getClientConfig(this.getCompanionWebStatus()),
+          });
+        }
+
+        case 'story_app_update_mobile_push': {
+          if (!this.mobileNotifier) {
+            return fail('推送模块尚未初始化');
+          }
+          try {
+            this.mobileNotifier.updateConfig(params && typeof params === 'object' ? params : {});
+            return ok(
+              {
+                supported: true,
+                config: this.mobileNotifier.getClientConfig(this.getCompanionWebStatus()),
+              },
+              '手机后台推送配置已保存',
+            );
+          } catch (err) {
+            return fail(err instanceof Error ? err.message : String(err));
+          }
+        }
+
+        case 'story_app_test_mobile_push': {
+          if (!this.mobileNotifier) {
+            return fail('推送模块尚未初始化');
+          }
+          const testRes = await this.mobileNotifier.sendTest({
+            companionStatus: this.getCompanionWebStatus(),
+          });
+          if (!testRes.ok) {
+            return fail(testRes.error || '测试推送发送失败');
+          }
+          return ok(
+            {
+              ok: true,
+              result: testRes,
+              config: this.mobileNotifier.getClientConfig(this.getCompanionWebStatus()),
+            },
+            '测试推送已发送',
+          );
         }
 
         case 'story_app_update_im_bridge':

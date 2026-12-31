@@ -22,6 +22,7 @@ import { UserPersonas, type PersonaSnapshot } from './UserPersonas';
 import { CharacterCardLibrary } from './CharacterCardLibrary';
 type ImBridgeStatusSummary = Record<string, any>;
 import { CompanionWebSettings } from './CompanionWebSettings';
+import { MobilePushSettings, type MobilePushConfigSummary } from './MobilePushSettings';
 import { CompanionMobileHeader, CompanionMobileToast } from './CompanionMobileChrome';
 import {
   CompanionAppClient,
@@ -4655,7 +4656,11 @@ export function AppView() {
                   {pendingSend}
                 </div>
                 <div className="story-paper">
-                  <div className="muted">🕯️ {activeCard?.name ?? '角色'} 正在落笔构思中……（若主界面已回复完，可点右上角「刷新」）</div>
+                  <div className="muted">
+                    {companionMode
+                      ? `🕯️ ${activeCard?.name ?? '角色'} 正在电脑端后台落笔构思中……可放心切到其他 App，完成后切回自动同步（已配置推送将弹窗提醒）`
+                      : `🕯️ ${activeCard?.name ?? '角色'} 正在落笔构思中……（若主界面已回复完，可点右上角「刷新」）`}
+                  </div>
                   <button className="btn btn-xs" type="button" onClick={() => void restorePendingInput()}>
                     {submissionIdRef.current ? '取消等待并恢复输入' : '结束侧栏等待'}
                   </button>
@@ -6059,7 +6064,29 @@ export function AppView() {
               </div>
 
               <div className="card-box">
-                <strong>基础状态栏</strong>
+                <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
+                  <strong>基础状态栏</strong>
+                  {!readOnly && activeCard && (
+                    data.sessionState.timeOfDay ||
+                    data.sessionState.location ||
+                    data.sessionState.mood ||
+                    data.sessionState.outfit ||
+                    data.sessionState.affection !== 0 ||
+                    data.sessionState.inventory.length > 0
+                  ) && (
+                    <button
+                      type="button"
+                      className="btn btn-xs"
+                      title="清空当前角色卡基础状态字段（不影响剧情正文与楼层摘要）"
+                      onClick={async () => {
+                        const res = await callTool('story_app_reset_session_state', {});
+                        if (res) setStatusMsg('已重置当前角色卡基础状态栏');
+                      }}
+                    >
+                      重置基础状态
+                    </button>
+                  )}
+                </div>
                 <div className="muted">时辰：{data.sessionState.timeOfDay || '未记录'} · 地点：{data.sessionState.location || '未记录'}</div>
                 <div className="muted">情绪：{data.sessionState.mood || '未记录'} · 好感：{data.sessionState.affection}</div>
                 <div className="muted">衣着：{data.sessionState.outfit || '未记录'}</div>
@@ -6075,42 +6102,95 @@ export function AppView() {
 
               {stateSubTab === 'connect' && (
                 <>
-
-              {!companionMode ? (
-                <>
-                  <CompanionWebSettings
-                    config={data.config.companionWeb}
-                    status={data.companionWebStatus}
-                    onSave={async (patch) => {
-                      const ok = await callTool('story_app_update_companion_web', patch as Record<string, unknown>);
-                      if (ok) {
-                        setStatusMsg(
-                          patch.enabled === false
-                            ? '手机伴侣（PWA）服务已关闭'
-                            : '手机伴侣（PWA）配置已更新',
-                        );
-                      }
-                    }}
-                    onRotateSecret={async () => {
-                      const app = appRef.current;
-                      if (!app) return;
-                      const res = await callAppTool(app, 'story_app_rotate_companion_secret', {});
-                      const sc = res?.structuredContent as
-                        | { companionWebStatus?: CompanionWebStatusSummary }
-                        | undefined;
-                      if (sc?.companionWebStatus) {
-                        setData((prev) =>
-                          prev ? { ...prev, companionWebStatus: sc.companionWebStatus } : prev,
-                        );
-                      }
-                      setStatusMsg('配对码已重置，旧设备登录会话已全部失效');
-                    }}
-                  />
-                </>
-              ) : (
+              {!companionMode && (
+                <CompanionWebSettings
+                  config={data.config.companionWeb}
+                  status={data.companionWebStatus}
+                  onSave={async (patch) => {
+                    const ok = await callTool('story_app_update_companion_web', patch as Record<string, unknown>);
+                    if (ok) {
+                      setStatusMsg(
+                        patch.enabled === false
+                          ? '手机伴侣（PWA）服务已关闭'
+                          : '手机伴侣（PWA）配置已更新',
+                      );
+                    }
+                  }}
+                  onRotateSecret={async () => {
+                    const app = appRef.current;
+                    if (!app) return;
+                    const res = await callAppTool(app, 'story_app_rotate_companion_secret', {});
+                    const sc = res?.structuredContent as
+                      | { companionWebStatus?: CompanionWebStatusSummary }
+                      | undefined;
+                    if (sc?.companionWebStatus) {
+                      setData((prev) =>
+                        prev ? { ...prev, companionWebStatus: sc.companionWebStatus } : prev,
+                      );
+                    }
+                    setStatusMsg('配对码已重置，旧设备登录会话已全部失效');
+                  }}
+                />
+              )}
+              <MobilePushSettings
+                companionMode={companionMode}
+                loadConfig={async () => {
+                  const app = appRef.current;
+                  if (!app) return null;
+                  try {
+                    const res = await callAppTool(app, 'story_app_get_mobile_push', {});
+                    const sc = res?.structuredContent as
+                      | { supported?: boolean; config?: MobilePushConfigSummary }
+                      | undefined;
+                    if (res?.isError || !sc?.supported || !sc.config) return null;
+                    return sc.config;
+                  } catch {
+                    return null;
+                  }
+                }}
+                onSave={async (patch) => {
+                  const app = appRef.current;
+                  if (!app) return { ok: false, error: '面板尚未连接' };
+                  try {
+                    const res = await callAppTool(app, 'story_app_update_mobile_push', patch as Record<string, unknown>);
+                    if (res?.isError) {
+                      const msg = (res.content ?? [])
+                        .map((c) => ('text' in c && typeof c.text === 'string' ? c.text : ''))
+                        .filter(Boolean)
+                        .join(' ');
+                      return { ok: false, error: msg || '保存推送设置失败' };
+                    }
+                    const sc = res?.structuredContent as { config?: MobilePushConfigSummary } | undefined;
+                    setStatusMsg('手机后台推送配置已保存');
+                    return { ok: true, config: sc?.config };
+                  } catch (err) {
+                    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+                  }
+                }}
+                onTest={async () => {
+                  const app = appRef.current;
+                  if (!app) return { ok: false, error: '面板尚未连接' };
+                  try {
+                    const res = await callAppTool(app, 'story_app_test_mobile_push', {});
+                    if (res?.isError) {
+                      const msg = (res.content ?? [])
+                        .map((c) => ('text' in c && typeof c.text === 'string' ? c.text : ''))
+                        .filter(Boolean)
+                        .join(' ');
+                      return { ok: false, error: msg || '测试推送发送失败' };
+                    }
+                    const sc = res?.structuredContent as { config?: MobilePushConfigSummary } | undefined;
+                    setStatusMsg('测试推送已发送，请查看手机弹窗');
+                    return { ok: true, config: sc?.config };
+                  } catch (err) {
+                    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+                  }
+                }}
+              />
+              {companionMode && (
                 <div className="card-box">
                   <div className="muted">
-                    手机伴侣连接、配对码与外部 IM 密钥配置仅支持在电脑端 Antigravity 侧边栏中修改。
+                    手机伴侣开关与配对码仅支持在 NekoPaper 桌面端窗口中修改；上方推送提醒可直接在手机端粘贴地址并测试。
                   </div>
                 </div>
               )}

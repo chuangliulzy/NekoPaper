@@ -1371,6 +1371,10 @@ body {
   font-size: 12px;
 }
 
+.companion-settings-body > .companion-field {
+  flex: 0 0 auto;
+}
+
 .companion-pair-panel {
   display: flex;
   flex-wrap: wrap;

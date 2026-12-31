@@ -144,6 +144,8 @@ export class CompanionAppClient implements AppRpcClient {
   private encKey: Uint8Array | null = loadStoredEncKey();
   private eventSource: EventSource | null = null;
   private visibilityListener: (() => void) | null = null;
+  private pageShowListener: ((ev: PageTransitionEvent) => void) | null = null;
+  private hiddenAt = 0;
   private closed = false;
 
   public hasReadyCredentials(): boolean {
@@ -239,14 +241,29 @@ export class CompanionAppClient implements AppRpcClient {
     this.openSse();
     if (!this.visibilityListener && typeof document !== 'undefined') {
       this.visibilityListener = () => {
-        if (this.closed || document.visibilityState !== 'visible' || !this.encKey) return;
-        if (!this.eventSource || this.eventSource.readyState === EventSource.CLOSED) {
+        if (this.closed) return;
+        if (document.visibilityState === 'hidden') {
+          this.hiddenAt = Date.now();
+          return;
+        }
+        if (document.visibilityState !== 'visible' || !this.encKey) return;
+        const hiddenMs = this.hiddenAt ? Date.now() - this.hiddenAt : 0;
+        this.hiddenAt = 0;
+        if (!this.eventSource || this.eventSource.readyState !== EventSource.OPEN || hiddenMs >= 3000) {
           this.openSse();
         }
         // Pull fresh state after returning from lock screen or background
         this.onRemoteEvent?.({ type: 'revision' });
       };
       document.addEventListener('visibilitychange', this.visibilityListener);
+    }
+    if (!this.pageShowListener && typeof window !== 'undefined') {
+      this.pageShowListener = (ev: PageTransitionEvent) => {
+        if (this.closed || !ev.persisted || !this.encKey) return;
+        this.openSse();
+        this.onRemoteEvent?.({ type: 'revision' });
+      };
+      window.addEventListener('pageshow', this.pageShowListener);
     }
   }
 
@@ -255,6 +272,10 @@ export class CompanionAppClient implements AppRpcClient {
     if (this.visibilityListener && typeof document !== 'undefined') {
       document.removeEventListener('visibilitychange', this.visibilityListener);
       this.visibilityListener = null;
+    }
+    if (this.pageShowListener && typeof window !== 'undefined') {
+      window.removeEventListener('pageshow', this.pageShowListener);
+      this.pageShowListener = null;
     }
     if (this.eventSource) {
       this.eventSource.close();
