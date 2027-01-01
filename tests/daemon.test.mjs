@@ -1704,25 +1704,61 @@ test('companion-web removes blocking Google Fonts, supports ETag 304 caching, an
     const etag = res1.headers.get('etag');
     assert.ok(etag && etag.length >= 8);
     assert.equal(res1.headers.get('cache-control'), 'private, no-cache');
+    assert.equal(res1.headers.get('vary'), 'Accept-Encoding, Cookie');
     const html1 = await res1.text();
     assert.equal(html1.includes('fonts.googleapis.com'), false);
 
     const res2 = await fetch(`${base}/`, { headers: { 'If-None-Match': etag } });
     assert.equal(res2.status, 304);
 
-    // 4. Gzip-before-encrypt RPC response shrinks payload and decrypts+gunzips cleanly
+    // 4. Gzip-before-encrypt RPC response shrinks payload, Set-Cookie includes Max-Age + Expires,
+    // malformed sibling cookie never breaks auth, and silent authKey re-auth recovers lost cookies.
     const { default: zlib } = await import('node:zlib');
     const chal = await (await fetch(`${base}/api/challenge`)).json();
-    const proof = nativeCrypto.computeCompanionAuthProof(cw.ensureSecrets().pairCode, chal.nonce);
+    const cwKeys = nativeCrypto.deriveCompanionKeys(cw.ensureSecrets().pairCode);
+    const proof = browserCrypto.computeCompanionAuthProofWithKey(cwKeys.authKey, chal.nonce);
     const authRes = await fetch(`${base}/api/auth`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ nonce: chal.nonce, proof }),
     });
     assert.equal(authRes.status, 200);
-    const cookie = (authRes.headers.get('set-cookie') || '').split(';')[0];
-    const cwKeys = nativeCrypto.deriveCompanionKeys(cw.ensureSecrets().pairCode);
+    const setCookieHeader = authRes.headers.get('set-cookie') || '';
+    assert.ok(setCookieHeader.includes('Max-Age=2592000'), `Expected Max-Age=2592000 in Set-Cookie: ${setCookieHeader}`);
+    assert.ok(setCookieHeader.includes('Expires='), `Expected Expires= in Set-Cookie: ${setCookieHeader}`);
+    const cookie = setCookieHeader.split(';')[0];
+
+    // Authenticated GET / also sends Vary: Accept-Encoding, Cookie
+    const resAuthedHtml = await fetch(`${base}/`, { headers: { Cookie: cookie } });
+    assert.equal(resAuthedHtml.status, 200);
+    assert.equal(resAuthedHtml.headers.get('vary'), 'Accept-Encoding, Cookie');
+
+    // Malformed unrelated sibling cookie must not break valid session auth
+    const statusWithBadCookie = await fetch(`${base}/api/status`, {
+      headers: { Cookie: `bad=%ZZ; ${cookie}` },
+    });
+    assert.equal(statusWithBadCookie.status, 200);
+
+    // Lost cookie returns 401 -> silent re-auth with stored authKey mints a new valid cookie
     const reqE2e = browserCrypto.encryptCompanionJson(cwKeys.encKey, { action: 'story_app_bootstrap', params: {} }, 'rpc:req');
+    const noCookieRpc = await fetch(`${base}/api/rpc`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ e2e: reqE2e }),
+    });
+    assert.equal(noCookieRpc.status, 401);
+
+    const chal2 = await (await fetch(`${base}/api/challenge`)).json();
+    const proof2 = browserCrypto.computeCompanionAuthProofWithKey(cwKeys.authKey, chal2.nonce);
+    const reauthRes = await fetch(`${base}/api/auth`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ nonce: chal2.nonce, proof: proof2 }),
+    });
+    assert.equal(reauthRes.status, 200);
+    const freshCookie = (reauthRes.headers.get('set-cookie') || '').split(';')[0];
+    assert.ok(freshCookie.startsWith('tavern_companion_session='));
+
     const cwBig = new CompanionWebManager({
       storage: { rootDir: root, getConfig: () => ({}) },
       getRuntimeVersion: () => '0.1.0-test',
@@ -1739,7 +1775,7 @@ test('companion-web removes blocking Google Fonts, supports ETag 304 caching, an
       const baseBig = stBig.localUrl || `http://127.0.0.1:${stBig.port}`;
       const rpcGz = await (await fetch(`${baseBig}/api/rpc`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Cookie: cookie, 'X-Companion-Accept-Gzip': '1' },
+        headers: { 'Content-Type': 'application/json', Cookie: freshCookie, 'X-Companion-Accept-Gzip': '1' },
         body: JSON.stringify({ e2e: reqE2e }),
       })).json();
       assert.equal(rpcGz.gz, 1);
@@ -1751,6 +1787,17 @@ test('companion-web removes blocking Google Fonts, supports ETag 304 caching, an
     } finally {
       await cwBig.stop();
     }
+
+    // Rotating secret invalidates the old authKey with HTTP 403
+    cw.rotateSecret();
+    const chal3 = await (await fetch(`${base}/api/challenge`)).json();
+    const staleProof = browserCrypto.computeCompanionAuthProofWithKey(cwKeys.authKey, chal3.nonce);
+    const staleReauthRes = await fetch(`${base}/api/auth`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ nonce: chal3.nonce, proof: staleProof }),
+    });
+    assert.equal(staleReauthRes.status, 403);
   } finally {
     await cw.stop();
     cleanup(root);

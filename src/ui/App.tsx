@@ -1157,6 +1157,29 @@ export function AppView() {
         void startAuthenticated().catch((err) => {
           if (appRef.current === client) setStatusMsg(`连接失败: ${String(err)}`);
         });
+      } else if (client.hasStoredEncKey()) {
+        setStatusMsg('正在自动恢复加密会话...');
+        void client
+          .ensureAuthenticatedSession()
+          .then(async (res) => {
+            if (appRef.current !== client) return;
+            if (res.ok) {
+              if (typeof res.desktopRelayOnline === 'boolean') {
+                setCompanionDesktopOnline(res.desktopRelayOnline);
+              }
+              await startAuthenticated();
+            } else if (res.invalidCredentials) {
+              setCompanionPairError(res.error ?? '');
+              setCompanionNeedsPair(true);
+            } else {
+              setStatusMsg(res.error || '连接波动，请点击重试连接');
+            }
+          })
+          .catch((err) => {
+            if (appRef.current === client) {
+              setStatusMsg(`连接波动，请点击重试连接: ${String(err)}`);
+            }
+          });
       } else {
         setCompanionNeedsPair(true);
       }
@@ -4180,20 +4203,20 @@ export function AppView() {
       {!companionMode && (
       <div className="tabs">
         <button className={`tab-btn ${tab === 'chat' ? 'active' : ''}`} onClick={() => setTab('chat')}>
-          正文<span className="tab-extra"> ({data.storyTurns?.length ?? 0})</span>
+          正文
         </button>
         <button className={`tab-btn ${tab === 'cards' ? 'active' : ''}`} onClick={() => setTab('cards')}>
-          角色<span className="tab-extra"> ({data.cards.length})</span>
+          角色
         </button>
         <button className={`tab-btn ${tab === 'personas' ? 'active' : ''}`} onClick={() => setTab('personas')}
           title={`玩家人设：${data.config.userName || 'User'}`}>
           玩家
         </button>
         <button className={`tab-btn ${tab === 'presets' ? 'active' : ''}`} onClick={() => setTab('presets')}>
-          预设<span className="tab-extra"> ({data.presets.length})</span>
+          预设
         </button>
         <button className={`tab-btn ${tab === 'lorebooks' ? 'active' : ''}`} onClick={() => setTab('lorebooks')}>
-          世界书<span className="tab-extra"> ({data.lorebooks.length + (activeCard?.hasEmbeddedLorebook ? 1 : 0)})</span>
+          世界书
         </button>
         <button className={`tab-btn ${tab === 'memory' ? 'active' : ''}`} onClick={() => setTab('memory')}>
           记忆<span className="tab-extra">{(data.config.memoryPlugin?.enabled || data.tableDbStatus?.config.enabled || data.tableDbStatus?.plotPlannerEffectivelyActive) ? ' ●' : ''}</span>

@@ -11,6 +11,7 @@ import {
 import type { AppCallOptions, AppRpcClient, AppToolResult } from './app-rpc';
 
 const E2E_STORAGE_KEY = 'tavern_companion_e2e_key_v1';
+const AUTH_STORAGE_KEY = 'tavern_companion_auth_key_v1';
 
 export interface CompanionBootMeta {
   version: string;
@@ -58,9 +59,9 @@ export function consumeHashPairCode(): string | null {
   return code || null;
 }
 
-function loadStoredEncKey(): Uint8Array | null {
+function loadStoredKey(storageKey: string): Uint8Array | null {
   try {
-    const raw = window.localStorage.getItem(E2E_STORAGE_KEY);
+    const raw = window.localStorage.getItem(storageKey);
     if (!raw) return null;
     const bytes = hexToBytes(raw);
     return bytes && bytes.length === 32 ? bytes : null;
@@ -69,20 +70,29 @@ function loadStoredEncKey(): Uint8Array | null {
   }
 }
 
-function saveStoredEncKey(key: Uint8Array): void {
+function saveStoredKey(storageKey: string, key: Uint8Array): void {
   try {
-    window.localStorage.setItem(E2E_STORAGE_KEY, bytesToHex(key));
+    window.localStorage.setItem(storageKey, bytesToHex(key));
   } catch {
     // ignore private-browsing quota issues
   }
 }
 
-function clearStoredEncKey(): void {
+function clearStoredCredentials(): void {
   try {
     window.localStorage.removeItem(E2E_STORAGE_KEY);
+    window.localStorage.removeItem(AUTH_STORAGE_KEY);
   } catch {
     // ignore
   }
+}
+
+function loadStoredEncKey(): Uint8Array | null {
+  return loadStoredKey(E2E_STORAGE_KEY);
+}
+
+function loadStoredAuthKey(): Uint8Array | null {
+  return loadStoredKey(AUTH_STORAGE_KEY);
 }
 
 const TEXT_DECODER = new TextDecoder();
@@ -142,7 +152,11 @@ export class CompanionAppClient implements AppRpcClient {
   public onAuthLost: ((reason?: string) => void) | null = null;
 
   private encKey: Uint8Array | null = loadStoredEncKey();
+  private authKey: Uint8Array | null = loadStoredAuthKey();
   private eventSource: EventSource | null = null;
+  private sseDesired = false;
+  private lastSseReauthAt = 0;
+  private reauthInFlight: Promise<{ ok: boolean; invalidCredentials?: boolean; error?: string; desktopRelayOnline?: boolean }> | null = null;
   private visibilityListener: (() => void) | null = null;
   private pageShowListener: ((ev: PageTransitionEvent) => void) | null = null;
   private hiddenAt = 0;
@@ -151,6 +165,150 @@ export class CompanionAppClient implements AppRpcClient {
   public hasReadyCredentials(): boolean {
     const boot = getCompanionBootMeta();
     return Boolean(boot?.authenticated && this.encKey);
+  }
+
+  public hasStoredEncKey(): boolean {
+    return Boolean(this.encKey);
+  }
+
+  public async reauthenticateWithStoredKey(): Promise<{
+    ok: boolean;
+    invalidCredentials?: boolean;
+    error?: string;
+    desktopRelayOnline?: boolean;
+  }> {
+    if (!this.authKey || !this.encKey) {
+      return { ok: false, invalidCredentials: true, error: '本地缺少配对鉴权密钥，请重新配对。' };
+    }
+    if (this.reauthInFlight) {
+      return this.reauthInFlight;
+    }
+    const authKey = this.authKey;
+    const run = async (): Promise<{
+      ok: boolean;
+      invalidCredentials?: boolean;
+      error?: string;
+      desktopRelayOnline?: boolean;
+    }> => {
+      try {
+        const chalRes = await fetchWithTimeout('/api/challenge', { credentials: 'same-origin' }, 12_000);
+        const chalJson = (await chalRes.json().catch(() => ({}))) as { nonce?: string; error?: string };
+        if (!chalRes.ok || !chalJson.nonce) {
+          return {
+            ok: false,
+            invalidCredentials: false,
+            error: chalJson.error ?? `获取续签挑战失败 (HTTP ${chalRes.status})`,
+          };
+        }
+        const proof = computeCompanionAuthProofWithKey(authKey, chalJson.nonce);
+        const authRes = await fetchWithTimeout(
+          '/api/auth',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            credentials: 'same-origin',
+            body: JSON.stringify({ nonce: chalJson.nonce, proof }),
+          },
+          12_000,
+        );
+        const authJson = (await authRes.json().catch(() => ({}))) as {
+          ok?: boolean;
+          error?: string;
+          desktopRelayOnline?: boolean;
+        };
+        if (authRes.status === 403) {
+          return {
+            ok: false,
+            invalidCredentials: true,
+            error: authJson.error ?? '电脑端配对密钥已变更，请重新配对。',
+          };
+        }
+        if (!authRes.ok || !authJson.ok) {
+          return {
+            ok: false,
+            invalidCredentials: false,
+            error: authJson.error ?? `自动续签失败 (HTTP ${authRes.status})`,
+          };
+        }
+        if (window.__TAVERN_COMPANION__) {
+          window.__TAVERN_COMPANION__.authenticated = true;
+        }
+        if (!this.closed && this.sseDesired) {
+          this.openSse();
+        }
+        return { ok: true, desktopRelayOnline: authJson.desktopRelayOnline };
+      } catch (err) {
+        return {
+          ok: false,
+          invalidCredentials: false,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    };
+    const promise = run().finally(() => {
+      if (this.reauthInFlight === promise) {
+        this.reauthInFlight = null;
+      }
+    });
+    this.reauthInFlight = promise;
+    return promise;
+  }
+
+  public async ensureAuthenticatedSession(): Promise<{
+    ok: boolean;
+    invalidCredentials?: boolean;
+    error?: string;
+    desktopRelayOnline?: boolean;
+  }> {
+    if (this.hasReadyCredentials()) {
+      return { ok: true };
+    }
+    if (!this.encKey) {
+      return { ok: false, invalidCredentials: true, error: '请先扫码或输入配对密钥连接电脑。' };
+    }
+    if (this.authKey) {
+      return this.reauthenticateWithStoredKey();
+    }
+    // Legacy client upgrade path: encKey exists without authKey. Probe /api/status to see if cookie is still valid.
+    try {
+      const res = await fetchWithTimeout('/api/status', { credentials: 'same-origin' }, 10_000);
+      if (res.status === 401) {
+        return {
+          ok: false,
+          invalidCredentials: true,
+          error: '登录会话已失效，请重新输入一次配对码（之后将自动保持登录）。',
+        };
+      }
+      if (!res.ok) {
+        return { ok: false, invalidCredentials: false, error: `连接检测失败 (HTTP ${res.status})` };
+      }
+      const outer = (await res.json().catch(() => ({}))) as { e2e?: string };
+      if (typeof outer.e2e === 'string') {
+        const dec = decryptCompanionJson<{ ok?: boolean; desktopRelayOnline?: boolean }>(
+          this.encKey,
+          outer.e2e,
+          'status:res',
+        );
+        if (dec && dec.ok) {
+          if (window.__TAVERN_COMPANION__) {
+            window.__TAVERN_COMPANION__.authenticated = true;
+          }
+          return { ok: true, desktopRelayOnline: dec.desktopRelayOnline };
+        }
+        return {
+          ok: false,
+          invalidCredentials: true,
+          error: '电脑端配对密钥已变更，请重新配对。',
+        };
+      }
+      return { ok: false, invalidCredentials: false, error: '无法解析电脑端响应，请点击重试连接。' };
+    } catch (err) {
+      return {
+        ok: false,
+        invalidCredentials: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
   }
 
   public async pairWithCode(rawCode: string): Promise<{ ok: boolean; error?: string; desktopRelayOnline?: boolean }> {
@@ -186,7 +344,9 @@ export class CompanionAppClient implements AppRpcClient {
     }
 
     this.encKey = encKey;
-    saveStoredEncKey(encKey);
+    this.authKey = authKey;
+    saveStoredKey(E2E_STORAGE_KEY, encKey);
+    saveStoredKey(AUTH_STORAGE_KEY, authKey);
     if (window.__TAVERN_COMPANION__) {
       window.__TAVERN_COMPANION__.authenticated = true;
     }
@@ -221,11 +381,25 @@ export class CompanionAppClient implements AppRpcClient {
         // ignore malformed frames
       }
     };
+    es.onerror = () => {
+      if (this.closed || !this.sseDesired || es.readyState !== EventSource.CLOSED) return;
+      if (!this.authKey || !this.encKey) return;
+      const now = Date.now();
+      if (now - this.lastSseReauthAt < 10_000) return;
+      this.lastSseReauthAt = now;
+      void this.reauthenticateWithStoredKey().then((res) => {
+        if (res.invalidCredentials) {
+          this.handleUnauthorized(res.error || '配对密钥已变更，请重新配对。');
+        }
+      });
+    };
   }
 
   private handleUnauthorized(reason: string): void {
+    this.sseDesired = false;
     this.encKey = null;
-    clearStoredEncKey();
+    this.authKey = null;
+    clearStoredCredentials();
     if (this.eventSource) {
       this.eventSource.close();
       this.eventSource = null;
@@ -238,6 +412,7 @@ export class CompanionAppClient implements AppRpcClient {
 
   public async connect(): Promise<void> {
     if (this.closed) return;
+    this.sseDesired = true;
     this.openSse();
     if (!this.visibilityListener && typeof document !== 'undefined') {
       this.visibilityListener = () => {
@@ -269,6 +444,7 @@ export class CompanionAppClient implements AppRpcClient {
 
   public async close(): Promise<void> {
     this.closed = true;
+    this.sseDesired = false;
     if (this.visibilityListener && typeof document !== 'undefined') {
       document.removeEventListener('visibilitychange', this.visibilityListener);
       this.visibilityListener = null;
@@ -316,21 +492,39 @@ export class CompanionAppClient implements AppRpcClient {
 
     const e2e = encryptCompanionJson(this.encKey, { action, params: actionParams }, 'rpc:req');
     const acceptGz = supportsGzipStream();
-    const res = await fetchWithTimeout(
-      '/api/rpc',
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(acceptGz ? { 'X-Companion-Accept-Gzip': '1' } : {}),
+    const sendRpc = () =>
+      fetchWithTimeout(
+        '/api/rpc',
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(acceptGz ? { 'X-Companion-Accept-Gzip': '1' } : {}),
+          },
+          credentials: 'same-origin',
+          body: JSON.stringify({ e2e }),
         },
-        credentials: 'same-origin',
-        body: JSON.stringify({ e2e }),
-      },
-      20_000,
-      options?.signal,
-    );
+        20_000,
+        options?.signal,
+      );
 
+    let res = await sendRpc();
+    if (res.status === 401) {
+      if (this.authKey && this.encKey) {
+        const reauth = await this.reauthenticateWithStoredKey();
+        if (reauth.ok) {
+          res = await sendRpc();
+        } else if (reauth.invalidCredentials) {
+          this.handleUnauthorized(reauth.error || '登录会话或端到端密钥已失效，请重新配对。');
+          throw new Error('登录已失效，请重新配对');
+        } else {
+          throw new Error(reauth.error || '连接波动，请稍后重试');
+        }
+      } else {
+        this.handleUnauthorized('登录会话或端到端密钥已失效，请重新配对。');
+        throw new Error('登录已失效，请重新配对');
+      }
+    }
     if (res.status === 401) {
       this.handleUnauthorized('登录会话或端到端密钥已失效，请重新配对。');
       throw new Error('登录已失效，请重新配对');
@@ -347,24 +541,26 @@ export class CompanionAppClient implements AppRpcClient {
       let dec: typeof payload | null = null;
       if (outer.gz === 1 && acceptGz) {
         const rawBytes = decryptCompanionBytes(this.encKey, outer.e2e, 'rpc:res');
-        if (rawBytes) {
+        if (!rawBytes) {
+          this.handleUnauthorized('响应解密失败，请重新配对。');
+          throw new Error('响应解密失败');
+        }
+        try {
+          const jsonText = await gunzipBytesToString(rawBytes);
+          dec = JSON.parse(jsonText) as typeof payload;
+        } catch {
           try {
-            const jsonText = await gunzipBytesToString(rawBytes);
-            dec = JSON.parse(jsonText) as typeof payload;
+            dec = JSON.parse(TEXT_DECODER.decode(rawBytes)) as typeof payload;
           } catch {
-            try {
-              dec = JSON.parse(TEXT_DECODER.decode(rawBytes)) as typeof payload;
-            } catch {
-              dec = null;
-            }
+            throw new Error('响应解码中断，请重试');
           }
         }
       } else {
         dec = decryptCompanionJson<typeof payload>(this.encKey, outer.e2e, 'rpc:res');
-      }
-      if (!dec) {
-        this.handleUnauthorized('响应解密失败，请重新配对。');
-        throw new Error('响应解密失败');
+        if (!dec) {
+          this.handleUnauthorized('响应解密失败，请重新配对。');
+          throw new Error('响应解密失败');
+        }
       }
       payload = dec;
     } else {
@@ -403,16 +599,34 @@ export class CompanionAppClient implements AppRpcClient {
       return { ok: false, error: '未配对' };
     }
     const e2e = encryptCompanionJson(this.encKey, { text }, 'send:req');
-    const res = await fetchWithTimeout(
-      '/api/send',
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'same-origin',
-        body: JSON.stringify({ e2e }),
-      },
-      15_000,
-    );
+    const postSend = () =>
+      fetchWithTimeout(
+        '/api/send',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          credentials: 'same-origin',
+          body: JSON.stringify({ e2e }),
+        },
+        15_000,
+      );
+    let res = await postSend();
+    if (res.status === 401) {
+      if (this.authKey && this.encKey) {
+        const reauth = await this.reauthenticateWithStoredKey();
+        if (reauth.ok) {
+          res = await postSend();
+        } else if (reauth.invalidCredentials) {
+          this.handleUnauthorized(reauth.error || '登录已失效，请重新配对。');
+          return { ok: false, error: '登录已失效，请重新配对' };
+        } else {
+          return { ok: false, error: reauth.error || '连接波动，请稍后重试' };
+        }
+      } else {
+        this.handleUnauthorized('登录已失效，请重新配对。');
+        return { ok: false, error: '登录已失效，请重新配对' };
+      }
+    }
     if (res.status === 401) {
       this.handleUnauthorized('登录已失效，请重新配对。');
       return { ok: false, error: '登录已失效，请重新配对' };
@@ -430,8 +644,9 @@ export class CompanionAppClient implements AppRpcClient {
   }
 
   public async logout(): Promise<void> {
-    clearStoredEncKey();
+    clearStoredCredentials();
     this.encKey = null;
+    this.authKey = null;
     await fetch('/api/logout', { method: 'POST', credentials: 'same-origin' }).catch(() => undefined);
     this.handleUnauthorized('已退出登录。');
   }

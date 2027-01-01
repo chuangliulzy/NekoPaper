@@ -130,8 +130,14 @@ function parseCookies(cookieHeader) {
             continue;
         const key = part.slice(0, eq).trim();
         const val = part.slice(eq + 1).trim();
-        if (key)
-            out[key] = decodeURIComponent(val);
+        if (key) {
+            try {
+                out[key] = decodeURIComponent(val);
+            }
+            catch {
+                out[key] = val;
+            }
+        }
     }
     return out;
 }
@@ -472,18 +478,35 @@ export class CompanionWebManager {
         const sig = crypto.createHmac('sha256', secret).update(payload).digest('hex');
         return `${payload}.${sig}`;
     }
-    verifySessionCookie(token, secret, now = Date.now()) {
+    parseSessionCookieExpiry(token, secret, now = Date.now()) {
         if (!token)
-            return false;
+            return null;
         const parts = token.split('.');
         if (parts.length !== 3)
-            return false;
+            return null;
         const [expRaw, nonce, sig] = parts;
         const exp = Number(expRaw);
         if (!Number.isFinite(exp) || exp <= now || !nonce || !sig)
-            return false;
+            return null;
         const expected = crypto.createHmac('sha256', secret).update(`${expRaw}.${nonce}`).digest('hex');
-        return constantTimeEquals(sig, expected);
+        return constantTimeEquals(sig, expected) ? exp : null;
+    }
+    verifySessionCookie(token, secret, now = Date.now()) {
+        return this.parseSessionCookieExpiry(token, secret, now) !== null;
+    }
+    setSessionCookie(res, req, secrets) {
+        const exp = Date.now() + SESSION_MAX_AGE_SEC * 1000;
+        const cookieVal = this.signSessionCookie(secrets.sessionSecret, exp);
+        const isHttps = String(req.headers['x-forwarded-proto'] ?? '').toLowerCase() === 'https';
+        res.setHeader('Set-Cookie', `${SESSION_COOKIE_NAME}=${encodeURIComponent(cookieVal)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${SESSION_MAX_AGE_SEC}; Expires=${new Date(exp).toUTCString()}${isHttps ? '; Secure' : ''}`);
+    }
+    maybeRefreshSessionCookie(req, res) {
+        const cookies = parseCookies(req.headers.cookie);
+        const secrets = this.ensureSecrets();
+        const exp = this.parseSessionCookieExpiry(cookies[SESSION_COOKIE_NAME], secrets.sessionSecret);
+        if (exp !== null && exp - Date.now() < 25 * 24 * 60 * 60 * 1000) {
+            this.setSessionCookie(res, req, secrets);
+        }
     }
     isAuthenticated(req) {
         const cookies = parseCookies(req.headers.cookie);
@@ -717,10 +740,7 @@ export class CompanionWebManager {
                 return;
             }
             this.clearAuthFailures(ip);
-            const exp = Date.now() + SESSION_MAX_AGE_SEC * 1000;
-            const cookieVal = this.signSessionCookie(secrets.sessionSecret, exp);
-            const isHttps = String(req.headers['x-forwarded-proto'] ?? '').toLowerCase() === 'https';
-            res.setHeader('Set-Cookie', `${SESSION_COOKIE_NAME}=${encodeURIComponent(cookieVal)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${SESSION_MAX_AGE_SEC}${isHttps ? '; Secure' : ''}`);
+            this.setSessionCookie(res, req, secrets);
             this.sendJson(res, 200, { ok: true, desktopRelayOnline: this.isDesktopRelayOnline() });
             return;
         }
@@ -736,10 +756,14 @@ export class CompanionWebManager {
         // Root HTML serves the gzip-compressed SPA with ETag 304 revalidation (no user data inside; pairs cleanly via #pair= fragment)
         if (method === 'GET' && (pathname === '/' || pathname === '/index.html')) {
             this.applySecurityHeaders(res, 'text/html; charset=utf-8');
-            const { plain, gzip, etag } = this.getRenderedHtmlBuffers(this.isAuthenticated(req), this.isDesktopRelayOnline());
+            const authed = this.isAuthenticated(req);
+            if (authed) {
+                this.maybeRefreshSessionCookie(req, res);
+            }
+            const { plain, gzip, etag } = this.getRenderedHtmlBuffers(authed, this.isDesktopRelayOnline());
             res.setHeader('Cache-Control', 'private, no-cache');
             res.setHeader('ETag', etag);
-            res.setHeader('Vary', 'Accept-Encoding');
+            res.setHeader('Vary', 'Accept-Encoding, Cookie');
             if (String(req.headers['if-none-match'] ?? '').trim() === etag) {
                 res.statusCode = 304;
                 res.end();
@@ -764,6 +788,7 @@ export class CompanionWebManager {
             }
             this.recordClientBaseUrl(req);
             if (method === 'GET' && pathname === '/api/status') {
+                this.maybeRefreshSessionCookie(req, res);
                 this.sendEncryptedJson(res, 200, {
                     ok: true,
                     desktopRelayOnline: this.isDesktopRelayOnline(),
